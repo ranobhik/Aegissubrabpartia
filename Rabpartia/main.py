@@ -1,0 +1,742 @@
+"""Rabpartia — a portable subtitle timing workspace."""
+from dataclasses import replace
+from pathlib import Path
+import sys
+import time
+
+import pysubs2
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QRegularExpression, QSignalBlocker,
+                            QThread, QTime, QTimer, Qt, QUrl, Signal)
+from PySide6.QtGui import (QAction, QColor, QFont, QImage, QKeySequence, QPainter,
+                           QRegularExpressionValidator, QUndoCommand, QUndoStack)
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollBar, QSlider,
+                               QSplitter, QTableView, QTimeEdit, QVBoxLayout, QWidget)
+
+from media import envelope
+from subtitles import MAX_MS, TimeIndex, clock, read, snap, split_line, write
+from timeline import Timeline
+
+HERE = Path(__file__).resolve().parent
+MEDIA = 'Видео и звук (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.wav *.mp3 *.m4a *.flac *.ogg *.aac);;Все файлы (*)'
+
+
+class AudioJob(QThread):
+    result = Signal(object, str)
+
+    def __init__(self, path, parent):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        try:
+            peaks = envelope(self.path, self.isInterruptionRequested)
+            if peaks is not None:
+                self.result.emit(peaks, '' if len(peaks) else 'Нет звуковой дорожки')
+        except Exception as exc:
+            self.result.emit(None, f'Не удалось прочитать звук: {exc}')
+
+
+class Preview(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.image = QImage()
+        self.caption = self.name = ''
+        self.setMinimumHeight(100)
+
+    def frame(self, frame):
+        if frame.isValid():
+            self.image = frame.toImage()
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor('#090d13'))
+        if self.image.isNull():
+            p.setPen(QColor('#91a4be'))
+            p.setFont(QFont('Segoe UI', 12))
+            p.drawText(self.rect().adjusted(18, 0, -18, -32), Qt.AlignmentFlag.AlignCenter,
+                       self.name or 'Перетащите сюда видео, аудио или субтитры')
+        else:
+            size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = self.rect()
+            target.setSize(size)
+            target.moveCenter(self.rect().center())
+            p.drawImage(target, self.image)
+        if self.caption:
+            font = QFont('Segoe UI')
+            font.setPixelSize(max(16, min(38, self.height() // 12)))
+            font.setBold(True)
+            p.setFont(font)
+            area = self.rect().adjusted(22, 5, -22, -14)
+            flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap
+            p.setPen(QColor('#000000'))
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                p.drawText(area.translated(dx, dy), flags, self.caption)
+            p.setPen(QColor('#ffffff'))
+            p.drawText(area, flags, self.caption)
+        p.end()
+
+
+class Lines(QAbstractTableModel):
+    titles = ('№', 'Начало', 'Конец', 'Сек.', 'Актёр', 'Стиль', 'Текст реплики')
+
+    def __init__(self):
+        super().__init__()
+        self.doc = pysubs2.SSAFile()
+        self.times = TimeIndex(self.doc.events)
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.doc.events)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.titles)
+
+    def headerData(self, section, orientation, role):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.titles[section]
+
+    def data(self, idx, role):
+        if not idx.isValid():
+            return None
+        i, col = idx.row(), idx.column()
+        line = self.doc.events[i]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return (str(i + 1), clock(line.start), clock(line.end), f'{line.duration / 1000:.2f}',
+                    line.name or '—', line.style, line.text.replace(r'\N', ' ↵ '))[col]
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col in (0, 1, 2) and i in self.times.overlaps:
+                return QColor('#ff996e')
+            if line.is_comment:
+                return QColor('#8591a5')
+        if role == Qt.ItemDataRole.ToolTipRole and i in self.times.overlaps:
+            return 'Пересечение с другой репликой'
+
+
+class Change(QUndoCommand):
+    """Store only changed rows. Consecutive typing is one undo operation."""
+    def __init__(self, ui, row, count, lines, title, field=None):
+        super().__init__(title)
+        self.ui, self.row, self.field = ui, row, field
+        self.before = ui.lines[row:row + count]
+        self.after = lines
+        self.previous = ui.row
+        self.when = time.monotonic()
+        self.first = True
+
+    def id(self):
+        return 1 if self.field else -1
+
+    def mergeWith(self, other):
+        if self.row != other.row or self.field != other.field or other.when - self.when > 1.2:
+            return False
+        self.after, self.when = other.after, other.when
+        return True
+
+    def redo(self):
+        self.ui.apply(self.row, len(self.before), self.after, self.row + max(0, len(self.after) - 1),
+                      self.field if self.first else None)
+        self.first = False
+
+    def undo(self):
+        self.ui.apply(self.row, len(self.after), self.before, self.previous, None)
+
+
+class Editor(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.resize(1240, 890)
+        self.model = Lines()
+        self.path = None
+        self.row = -1
+        self.updating = False
+        self.jobs = []
+        self.current_job = None
+        self.stop_at = self.pending_seek = None
+        self.history = QUndoStack(self)
+        self.history.setUndoLimit(500)
+        self.history.cleanChanged.connect(self.title)
+        self.player = QMediaPlayer(self)
+        self.output = QAudioOutput(self)
+        self.player.setAudioOutput(self.output)
+        self.output.setVolume(.8)
+        self.sink = QVideoSink(self)
+        self.player.setVideoSink(self.sink)
+        self.preview = Preview()
+        self.sink.videoFrameChanged.connect(self.preview.frame)
+        self.seek_timer = QTimer(self, singleShot=True, interval=33)
+        self.seek_timer.timeout.connect(self.flush_seek)
+        self.make_ui()
+        self.player.positionChanged.connect(self.on_position)
+        self.player.durationChanged.connect(self.on_duration)
+        self.player.playbackStateChanged.connect(self.play_state)
+        self.player.errorOccurred.connect(lambda code, msg: self.alert('Ошибка воспроизведения: ' + msg))
+        self.make_actions()
+        self.set_document(pysubs2.SSAFile(), None)
+        self.backup_timer = QTimer(self, interval=60000)
+        self.backup_timer.timeout.connect(self.backup)
+        self.backup_timer.start()
+
+    @property
+    def lines(self):
+        return self.model.doc.events
+
+    def button(self, label, slot, tip='', primary=False):
+        btn = QPushButton(label)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(lambda: slot())
+        btn.setToolTip(tip)
+        if primary:
+            btn.setObjectName('primary')
+        return btn
+
+    def make_ui(self):
+        base = QWidget()
+        self.setCentralWidget(base)
+        layout = QVBoxLayout(base)
+        layout.setContentsMargins(12, 8, 12, 6)
+        layout.setSpacing(6)
+        bar = QHBoxLayout()
+        logo = QLabel('R /  Rabpartia')
+        logo.setObjectName('brand')
+        bar.addWidget(logo)
+        bar.addSpacing(12)
+        bar.addWidget(self.button('Видео / аудио', self.choose_media, 'Ctrl+M'))
+        bar.addWidget(self.button('Субтитры', self.choose_subs, 'Ctrl+O'))
+        self.file_label = QLabel()
+        self.file_label.setObjectName('muted')
+        bar.addWidget(self.file_label, 1)
+        self.search = QLineEdit(placeholderText='Найти текст или актёра…')
+        self.search.setMaximumWidth(235)
+        self.search.returnPressed.connect(self.find_next)
+        bar.addWidget(self.search)
+        bar.addWidget(self.button('Сохранить', self.save, 'Ctrl+S', True))
+        layout.addLayout(bar)
+
+        panes = QSplitter(Qt.Orientation.Vertical)
+        panes.setChildrenCollapsible(False)
+        layout.addWidget(panes, 1)
+        top = QWidget()
+        video_layout = QVBoxLayout(top)
+        video_layout.setContentsMargins(0, 0, 0, 0)
+        video_layout.addWidget(self.preview, 1)
+        controls = QHBoxLayout()
+        self.play_btn = self.button('▶', self.play, 'Воспроизведение / пауза (F4)')
+        self.play_btn.setFixedWidth(42)
+        controls.addWidget(self.play_btn)
+        controls.addWidget(self.button('−1 c', lambda: self.seek(self.wave.position - 1000)))
+        controls.addWidget(self.button('+1 c', lambda: self.seek(self.wave.position + 1000)))
+        controls.addWidget(self.button('▶  Реплика', self.play_line, 'Прослушать выбранную строку (F5)'))
+        self.time = QLabel()
+        self.time.setObjectName('time')
+        controls.addWidget(self.time)
+        controls.addStretch()
+        controls.addWidget(QLabel('Звук'))
+        volume = QSlider(Qt.Orientation.Horizontal)
+        volume.setRange(0, 100)
+        volume.setValue(80)
+        volume.setFixedWidth(85)
+        volume.valueChanged.connect(lambda v: self.output.setVolume(v / 100))
+        controls.addWidget(volume)
+        speed = QComboBox()
+        speed.addItems(['0.5×', '0.75×', '1×', '1.25×', '1.5×', '2×'])
+        speed.setCurrentIndex(2)
+        speed.currentTextChanged.connect(lambda v: self.player.setPlaybackRate(float(v[:-1])))
+        controls.addWidget(speed)
+        controls.addSpacing(8)
+        controls.addWidget(self.button('−', lambda: self.wave.zoom(.8), 'Уменьшить масштаб'))
+        controls.addWidget(self.button('+', lambda: self.wave.zoom(1.25), 'Увеличить масштаб'))
+        video_layout.addLayout(controls)
+        panes.addWidget(top)
+
+        middle = QWidget()
+        track = QVBoxLayout(middle)
+        track.setContentsMargins(0, 0, 0, 0)
+        track.setSpacing(1)
+        self.wave = Timeline()
+        self.wave.index = self.model.times
+        self.wave.seek.connect(self.seek)
+        self.wave.select.connect(lambda row: self.choose_row(row, False))
+        self.wave.insert.connect(self.insert)
+        self.wave.retime.connect(self.retime)
+        self.wave.hint.connect(self.hint)
+        self.scroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.scroll.valueChanged.connect(self.wave.scroll)
+        self.wave.rangeChanged.connect(self.set_scroll)
+        track.addWidget(self.wave)
+        track.addWidget(self.scroll)
+        panes.addWidget(middle)
+
+        lower = QWidget()
+        entry = QVBoxLayout(lower)
+        entry.setContentsMargins(0, 0, 0, 0)
+        fields = QHBoxLayout()
+        self.start, self.end = QTimeEdit(), QTimeEdit()
+        for label, field in [('От', self.start), ('До', self.end)]:
+            field.setDisplayFormat('HH:mm:ss.zzz')
+            field.setMaximumTime(QTime.fromMSecsSinceStartOfDay(MAX_MS))
+            field.editingFinished.connect(self.change_times)
+            fields.addWidget(QLabel(label))
+            fields.addWidget(field)
+        self.actor = QLineEdit(placeholderText='Актёр / персонаж')
+        self.actor.setValidator(QRegularExpressionValidator(QRegularExpression('[^,]*'), self.actor))
+        self.actor.textEdited.connect(lambda s: self.edit_field('name', s))
+        fields.addWidget(self.actor, 1)
+        self.style_box = QComboBox()
+        self.style_box.setToolTip('Стиль из загруженного ASS')
+        self.style_box.setMaximumWidth(175)
+        self.style_box.textActivated.connect(lambda s: self.edit_field('style', s))
+        fields.addWidget(self.style_box)
+        fields.addWidget(self.button('+  Реплика', self.add_at_cursor, 'Новая реплика здесь (Ctrl+Enter)', True))
+        fields.addWidget(self.button('Разделить', self.split, 'Разделить в позиции видео и текстового курсора (Ctrl+B)'))
+        fields.addWidget(self.button('Удалить', self.delete, 'Удалить строку (Ctrl+Delete)'))
+        entry.addLayout(fields)
+        self.text = QPlainTextEdit(placeholderText='Текст реплики. Enter — новая строка, Ctrl+Enter — новая реплика.')
+        self.text.setUndoRedoEnabled(False)
+        self.text.setMaximumHeight(80)
+        self.text.setMinimumHeight(52)
+        self.text.textChanged.connect(lambda: self.edit_field('text', self.text.toPlainText().replace('\n', r'\N')))
+        entry.addWidget(self.text)
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(27)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for i, size in enumerate((55, 125, 125, 72, 154, 130)):
+            self.table.setColumnWidth(i, size)
+        self.table.selectionModel().currentRowChanged.connect(self.table_changed)
+        self.table.doubleClicked.connect(lambda _: self.text.setFocus())
+        entry.addWidget(self.table, 1)
+        panes.addWidget(lower)
+        panes.setSizes([390, 176, 270])
+        self.help = QLabel()
+        self.help.setObjectName('muted')
+        self.stats = QLabel()
+        self.statusBar().addWidget(self.help, 1)
+        self.statusBar().addPermanentWidget(self.stats)
+        self.hint('')
+
+    def make_actions(self):
+        def action(menu, label, shortcut, slot):
+            a = QAction(label, self)
+            a.setShortcut(QKeySequence(shortcut))
+            a.triggered.connect(lambda: slot())
+            menu.addAction(a)
+        files = self.menuBar().addMenu('Файл')
+        action(files, 'Новые субтитры', 'Ctrl+N', self.new)
+        action(files, 'Открыть видео или аудио…', 'Ctrl+M', self.choose_media)
+        action(files, 'Открыть субтитры…', 'Ctrl+O', self.choose_subs)
+        action(files, 'Сохранить', 'Ctrl+S', self.save)
+        action(files, 'Сохранить как ASS…', 'Ctrl+Shift+S', lambda: self.save(True))
+        action(files, 'Экспортировать SRT…', 'Ctrl+E', self.export_srt)
+        edit = self.menuBar().addMenu('Правка')
+        action(edit, 'Отменить', 'Ctrl+Z', self.history.undo)
+        action(edit, 'Повторить', 'Ctrl+Y', self.history.redo)
+        action(edit, 'Поиск', 'Ctrl+F', self.search.setFocus)
+        action(edit, 'Следующее совпадение', 'F3', self.find_next)
+        action(edit, 'Новая реплика', 'Ctrl+Return', self.add_at_cursor)
+        action(edit, 'Разделить реплику', 'Ctrl+B', self.split)
+        action(edit, 'Удалить реплику', 'Ctrl+Delete', self.delete)
+        playback = self.menuBar().addMenu('Просмотр')
+        action(playback, 'Пуск / пауза', 'F4', self.play)
+        action(playback, 'Прослушать реплику', 'F5', self.play_line)
+        action(playback, 'К началу реплики', 'F6', self.go_to_line)
+
+    def title(self):
+        name = self.path.name if self.path else 'Новые субтитры'
+        if not self.history.isClean():
+            name = '● ' + name
+        self.file_label.setText(name if len(name) < 28 else name[:24] + '…')
+        self.setWindowTitle(name + '  —  Rabpartia')
+
+    def hint(self, message):
+        self.help.setText(message or 'Протяните по волне → Создать саб   ·   Ctrl + колесо: масштаб   ·   F5: реплика')
+
+    def alert(self, message):
+        self.statusBar().showMessage(str(message), 7000)
+
+    def set_scroll(self, maximum, page, value):
+        with QSignalBlocker(self.scroll):
+            self.scroll.setRange(0, maximum)
+            self.scroll.setPageStep(page)
+            self.scroll.setValue(value)
+
+    def on_duration(self, value):
+        self.wave.duration = max(value, 10 * len(self.wave.peaks) if self.wave.peaks is not None else 0)
+        self.wave.scroll(self.wave.offset)
+        self.refresh_preview()
+
+    def refresh_preview(self):
+        pos = self.wave.position
+        self.time.setText(clock(pos) + '  /  ' + clock(self.wave.duration or self.model.times.duration))
+        text = self.model.times.caption(pos)
+        if text != self.preview.caption:
+            self.preview.caption = text
+            self.preview.update()
+        self.wave.update()
+
+    def seek(self, ms, final=True):
+        self.stop_at = None
+        if self.player.isPlaying():
+            self.player.pause()
+        self.wave.position = max(0, min(MAX_MS, ms))
+        self.refresh_preview()
+        self.pending_seek = self.wave.position
+        if final:
+            self.flush_seek()
+        elif not self.seek_timer.isActive():
+            self.seek_timer.start()
+
+    def flush_seek(self):
+        self.seek_timer.stop()
+        ms, self.pending_seek = self.pending_seek, None
+        if ms is not None and self.player.duration():
+            target = min(ms, self.player.duration() - 1)
+            if target != self.player.position():
+                self.player.setPosition(target)
+
+    def on_position(self, ms):
+        if not self.player.isPlaying() or self.wave.drag:
+            return
+        if self.stop_at is not None and ms >= self.stop_at:
+            self.seek(self.stop_at)
+            return
+        self.wave.position = ms
+        self.wave.reveal(ms)
+        self.refresh_preview()
+
+    def play_state(self, state):
+        self.play_btn.setText('Ⅱ' if state == QMediaPlayer.PlaybackState.PlayingState else '▶')
+
+    def play(self):
+        if self.player.source().isEmpty():
+            self.choose_media()
+            return
+        if self.player.isPlaying():
+            self.player.pause()
+        else:
+            self.wave.cancel()
+            self.stop_at = None
+            if self.wave.position >= self.player.duration():
+                self.seek(0)
+            self.player.play()
+
+    def play_line(self):
+        if self.row < 0 or self.player.source().isEmpty():
+            self.alert('Выберите реплику и откройте видео или аудио.')
+            return
+        self.go_to_line()
+        self.stop_at = self.lines[self.row].end
+        self.player.play()
+
+    def choose_media(self):
+        name, _ = QFileDialog.getOpenFileName(self, 'Видео или аудио', '', MEDIA)
+        if name:
+            self.open_media(Path(name))
+
+    def open_media(self, path):
+        for job in self.jobs:
+            job.requestInterruption()
+        self.wave.cancel()
+        self.wave.peaks = self.wave.cached = None
+        self.player.stop()
+        self.preview.image = QImage()
+        self.preview.name = path.name
+        self.preview.update()
+        self.player.setSource(QUrl.fromLocalFile(str(path.resolve())))
+        self.seek(0)
+        self.wave.scroll(0)
+        self.hint('Строится звуковая волна…')
+        job = AudioJob(path, self)
+        self.jobs.append(job)
+        self.current_job = job
+        job.result.connect(self.audio_ready)
+        job.finished.connect(self.job_finished)
+        job.start()
+
+    def job_finished(self):
+        job = self.sender()
+        self.jobs.remove(job)
+        if job is self.current_job:
+            self.current_job = None
+        job.deleteLater()
+
+    def audio_ready(self, peaks, error):
+        if self.sender() is not self.current_job:
+            return
+        self.wave.peaks, self.wave.cached = peaks, None
+        self.on_duration(self.player.duration())
+        self.hint(error)
+
+    def set_document(self, doc, path):
+        self.updating = True
+        self.wave.cancel()
+        self.model.beginResetModel()
+        self.model.doc = doc
+        self.wave.index = self.model.times = TimeIndex(self.lines)
+        self.model.endResetModel()
+        self.path = path
+        self.style_box.clear()
+        self.style_box.addItems(list(dict.fromkeys([*doc.styles, *(e.style for e in self.lines)])) or ['Default'])
+        self.history.clear()
+        self.updating = False
+        self.title()
+        self.choose_row(0 if self.lines else -1)
+        self.wave.scroll(self.wave.offset)
+
+    def table_changed(self, idx, previous):
+        if not self.updating and idx.isValid():
+            self.choose_row(idx.row())
+
+    def choose_row(self, row, jump=True, preserve=None):
+        self.updating = True
+        self.row = self.wave.active = row
+        self.wave.cancel()
+        if row >= 0:
+            if self.table.currentIndex().row() != row:
+                self.table.selectRow(row)
+            line = self.lines[row]
+            if jump:
+                self.go_to_line()
+        else:
+            line = pysubs2.SSAEvent(end=0, text='')
+        for widget in (self.start, self.end, self.actor, self.style_box, self.text):
+            widget.setEnabled(row >= 0)
+        self.start.setTime(QTime.fromMSecsSinceStartOfDay(line.start))
+        self.end.setTime(QTime.fromMSecsSinceStartOfDay(line.end))
+        if preserve != 'name':
+            self.actor.setText(line.name)
+        self.style_box.setCurrentText(line.style)
+        if preserve != 'text':
+            self.text.setPlainText(line.text.replace(r'\N', '\n'))
+        self.updating = False
+        self.stats.setText(f'Реплик: {len(self.lines)}    Пересечений (строк): {len(self.model.times.overlaps)}')
+        self.refresh_preview()
+
+    def go_to_line(self):
+        if self.row >= 0:
+            self.wave.cancel()
+            ms = self.lines[self.row].start
+            self.seek(ms)
+            self.wave.reveal(ms)
+
+    def apply(self, row, count, lines, target, preserve):
+        structural = count != len(lines)
+        timing = structural or self.lines[row].start != lines[0].start or self.lines[row].end != lines[0].end
+        self.updating = True
+        if structural:
+            self.model.beginResetModel()
+        self.lines[row:row + count] = lines
+        if timing:
+            self.wave.index = self.model.times = TimeIndex(self.lines)
+            self.wave.scroll(self.wave.offset)
+        if structural:
+            self.model.endResetModel()
+        elif timing:
+            self.model.dataChanged.emit(self.model.index(0, 0), self.model.index(len(self.lines) - 1, 6))
+        else:
+            self.model.dataChanged.emit(self.model.index(row, 0), self.model.index(row, 6))
+        self.choose_row(min(target, len(self.lines) - 1), False, preserve)
+
+    def edit_field(self, key, value):
+        if self.updating or self.row < 0:
+            return
+        line = self.lines[self.row]
+        if getattr(line, key) != value:
+            edited = replace(line, **{key: value})
+            self.history.push(Change(self, self.row, 1, [edited], 'Правка реплики', key))
+
+    def change_times(self):
+        if not self.updating and self.row >= 0:
+            self.retime(self.row, self.start.time().msecsSinceStartOfDay(), self.end.time().msecsSinceStartOfDay())
+
+    def retime(self, row, a, b):
+        line = self.lines[row]
+        if (a, b) == (line.start, line.end):
+            return
+        if not 0 <= a < b <= MAX_MS:
+            self.alert('Конец должен быть позже начала.')
+            self.choose_row(row, False)
+            return
+        self.history.push(Change(self, row, 1, [replace(line, start=a, end=b)], 'Тайминг'))
+        self.wave.reveal(a)
+
+    def add_at_cursor(self):
+        if self.wave.preview and not self.wave.drag:
+            self.wave.confirm()
+            return
+        a = snap(self.wave.position)
+        if a == MAX_MS:
+            self.alert('Достигнут предел длительности ASS.')
+            return
+        b = min(a + 2000, MAX_MS)
+        for i in self.model.times.between(a, b):
+            if self.lines[i].start > a:
+                b = self.lines[i].start
+                break
+        self.insert(a, b)
+
+    def insert(self, a, b):
+        style = self.style_box.currentText() or 'Default'
+        new = pysubs2.SSAEvent(start=a, end=b, style=style)
+        row = next((i for i, line in enumerate(self.lines) if line.start > a), len(self.lines))
+        self.history.push(Change(self, row, 0, [new], 'Создание реплики'))
+        self.go_to_line()
+        self.text.setFocus()
+
+    def delete(self):
+        if self.row >= 0:
+            self.history.push(Change(self, self.row, 1, [], 'Удаление реплики'))
+
+    def split(self):
+        if self.row < 0:
+            return
+        # QTextCursor counts UTF-16 units, unlike Python string indices.
+        cursor = self.text.textCursor().position()
+        prefix = self.text.toPlainText().encode('utf-16-le')[:2 * cursor].decode('utf-16-le')
+        try:
+            lines = split_line(self.lines[self.row], self.wave.position, len(prefix))
+        except ValueError as exc:
+            self.alert(exc)
+            return
+        self.history.push(Change(self, self.row, 1, lines, 'Разделение реплики'))
+        self.text.setFocus()
+
+    def find_next(self):
+        query = self.search.text().strip().casefold()
+        if not query:
+            return
+        for delta in range(1, len(self.lines) + 1):
+            row = (self.row + delta) % len(self.lines)
+            line = self.lines[row]
+            if query in (line.name + ' ' + line.plaintext).casefold():
+                self.choose_row(row)
+                return
+        self.alert('Совпадений не найдено')
+
+    def confirm_loss(self):
+        if self.history.isClean():
+            return True
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, 'Rabpartia', 'Сохранить изменения субтитров?',
+                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+        return answer == buttons.Discard or (answer == buttons.Save and self.save())
+
+    def new(self):
+        if self.confirm_loss():
+            self.set_document(pysubs2.SSAFile(), None)
+
+    def choose_subs(self):
+        name, _ = QFileDialog.getOpenFileName(self, 'Субтитры', '', 'Субтитры (*.ass *.srt)')
+        if name:
+            self.open_subs(Path(name))
+
+    def open_subs(self, path):
+        if not self.confirm_loss():
+            return
+        try:
+            doc = read(path)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Не удалось открыть субтитры', str(exc))
+            return
+        self.set_document(doc, path)
+        if path.suffix.lower() == '.srt':
+            self.alert('Импорт SRT. Ctrl+S — сохранить в ASS, Ctrl+E — экспортировать SRT.')
+
+    def save(self, save_as=False):
+        path = self.path
+        if save_as or not path or path.suffix.lower() != '.ass':
+            name, _ = QFileDialog.getSaveFileName(self, 'Сохранить субтитры',
+                                                   str(path.with_suffix('.ass')) if path else 'Реплики.ass',
+                                                   'Advanced SubStation Alpha (*.ass)')
+            if not name:
+                return False
+            path = Path(name if name.lower().endswith('.ass') else name + '.ass')
+        if not self.save_to(path):
+            return False
+        self.path = path
+        self.history.setClean()
+        self.title()
+        return True
+
+    def export_srt(self):
+        name, _ = QFileDialog.getSaveFileName(self, 'Экспорт текста без актёров и стилей',
+                                               str(self.path.with_suffix('.srt')) if self.path else 'Реплики.srt',
+                                               'SubRip (*.srt)')
+        if name:
+            self.save_to(Path(name if name.lower().endswith('.srt') else name + '.srt'))
+
+    def save_to(self, path):
+        try:
+            write(self.model.doc, path)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Не удалось сохранить', str(exc))
+            return False
+        self.alert('Сохранено: ' + str(path))
+        return True
+
+    def backup(self):
+        if self.history.isClean() or not self.lines:
+            return
+        try:
+            data = HERE / 'data'
+            data.mkdir(exist_ok=True)
+            name = self.path.stem if self.path else 'Новые субтитры'
+            write(self.model.doc, data / (name + '.autosave.ass'))
+        except Exception as exc:
+            self.alert('Ошибка резервного копирования: ' + str(exc))
+
+    def dragEnterEvent(self, event):
+        if any(u.isLocalFile() for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                self.open_path(Path(url.toLocalFile()))
+        event.acceptProposedAction()
+
+    def open_path(self, path):
+        if path.is_file():
+            if path.suffix.lower() in ('.srt', '.ass'):
+                self.open_subs(path)
+            else:
+                self.open_media(path)
+
+    def closeEvent(self, event):
+        if not self.confirm_loss():
+            event.ignore()
+            return
+        self.player.stop()
+        for job in self.jobs:
+            job.requestInterruption()
+        for job in self.jobs:
+            if not job.wait(2000):
+                event.ignore()
+                self.alert('Завершается чтение звука. Повторите закрытие через несколько секунд.')
+                return
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName('Rabpartia')
+    app.setStyle('Fusion')
+    app.setStyleSheet((HERE / 'theme.qss').read_text(encoding='utf8'))
+    ui = Editor()
+    ui.showMaximized()
+    for arg in sys.argv[1:]:
+        ui.open_path(Path(arg))
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
