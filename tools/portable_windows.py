@@ -92,7 +92,10 @@ def install_portable(archive, destination):
     output = destination / 'Aegisub-Timeline-Windows-x64.zip'
     shutil.copy2(archive, output)
     with zipfile.ZipFile(output, 'a') as package:
-        package.write(Path(__file__).with_name('Start.cmd'), 'aegisub-portable/Start.cmd')
+        tools = Path(__file__).resolve().parent
+        package.write(tools / 'Start.cmd', 'aegisub-portable/Start.cmd')
+        licence = tools / 'LICENCE' if (tools / 'LICENCE').exists() else ROOT / 'LICENCE'
+        package.write(licence, 'aegisub-portable/LICENCE')
     with zipfile.ZipFile(output) as package:
         exe, = [name for name in package.namelist() if name.endswith('/aegisub.exe')]
         if exe != 'aegisub-portable/aegisub.exe':

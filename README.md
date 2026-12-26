@@ -1,8 +1,12 @@
 # Aegisub Timeline для Windows x64
 
-**Запуск: [скачайте ZIP](https://github.com/ranobhik/Aegissubrabpartia/archive/refs/heads/main.zip) → распакуйте весь архив → дважды щёлкните `Start.cmd` в корне.** Клонировать этот репозиторий и вводить команды не нужно.
+### Скачать готовую программу
 
-### Первый запуск
+1. Откройте [Releases](https://github.com/ranobhik/Aegissubrabpartia/releases) и выберите **Aegisub-Timeline-Windows-x64.zip**. Архив появится после первой успешной сборки. **Code → Download ZIP** и **Source code** содержат исходники, а не готовый редактор.
+2. Распакуйте **весь** архив в папку, доступную для записи. Запустите `Start.cmd` в папке `aegisub-portable`. Visual Studio, Git и Python для этого не нужны.
+3. Если Windows сообщает об отсутствующей библиотеке MSVC, установите `Microsoft.CRT\VC_redist.x64.exe` из архива. Сборка не подписана и не является официальным выпуском Aegisub.
+
+### Сборка из исходников на своём компьютере (необязательно)
 
 Это исходники, а не готовый редактор. Один раз установите:
 
