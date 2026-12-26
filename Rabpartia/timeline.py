@@ -1,5 +1,4 @@
 """Interactive, horizontally scrollable waveform and subtitle track."""
-from math import ceil
 
 import numpy as np
 from PySide6.QtCore import QLine, QRect, Qt, Signal
@@ -16,7 +15,7 @@ class Timeline(QWidget):
     retime = Signal(int, int, int)
     rangeChanged = Signal(int, int, int)
     hint = Signal(str)
-    ruler = 24
+    ruler = 30
     track = 37
 
     def __init__(self, parent=None):
@@ -32,7 +31,8 @@ class Timeline(QWidget):
         self.cached = None
         self.drag = self.preview = None
         self.create = QPushButton('+  Создать саб', self)
-        self.create.setObjectName('primary')
+        self.create.setObjectName('rangeAction')
+        self.create.setFixedHeight(self.ruler - 4)
         self.create.setCursor(Qt.CursorShape.PointingHandCursor)
         self.create.hide()
         self.create.clicked.connect(self.confirm)
@@ -92,21 +92,21 @@ class Timeline(QWidget):
         if self.cached and self.cached[0] == key:
             return self.cached[1]
         image = QPixmap(self.size())
-        image.fill(QColor('#10161f'))
+        image.fill(QColor('#121011'))
         p = QPainter(image)
         w, bottom = self.width(), self.height() - self.track
         middle = (self.ruler + bottom) // 2
-        p.fillRect(0, 0, w, self.ruler, QColor('#1b2431'))
+        p.fillRect(0, 0, w, self.ruler, QColor('#241f20'))
         step = next(i for i in (100, 200, 500, 1000, 2000, 5000, 10000, 30000)
                     if i * self.scale >= 82000)
         for ms in range(self.offset // step * step, self.offset + self.span() + step, step):
             x = self.x(ms)
-            p.setPen(QColor('#273343'))
+            p.setPen(QColor('#332b2d'))
             p.drawLine(x, self.ruler - 4, x, bottom)
-            p.setPen(QColor('#a5b4c8'))
+            p.setPen(QColor('#c6b9ba'))
             label = clock(ms)[3:10] if ms < 3600000 else clock(ms)[:10]
-            p.drawText(x + 5, 16, label)
-        p.setPen(QColor('#315468'))
+            p.drawText(x + 5, 20, label)
+        p.setPen(QColor('#683330'))
         p.drawLine(0, middle, w, middle)
         if self.peaks is not None and len(self.peaks):
             # One peak per screen column, independent of the recording length.
@@ -115,7 +115,7 @@ class Timeline(QWidget):
             if n:
                 data = self.peaks[:max(bins[n - 1] + 1, bins[n])]
                 heights = np.maximum.reduceat(data, bins[:n]) * (middle - self.ruler - 3)
-                p.setPen(QColor('#63c9da'))
+                p.setPen(QColor('#fd7567'))
                 p.drawLines([QLine(x, middle - int(h), x, middle + int(h))
                              for x, h in enumerate(heights)])
         p.end()
@@ -150,32 +150,34 @@ class Timeline(QWidget):
             e = self.index.lines[row]
             selected = row == self.active
             if selected:
-                p.fillRect(a, self.ruler, b - a, bottom - self.ruler, QColor(77, 215, 196, 42))
+                p.fillRect(a, self.ruler, b - a, bottom - self.ruler, QColor(242, 51, 38, 34))
             rect = QRect(a + 1, bottom + 4, max(3, b - a - 2), self.track - 8)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor('#55ddc4' if selected else '#344859'))
+            p.setBrush(QColor('#c82f27' if selected else '#4d3a3b'))
             p.drawRoundedRect(rect, 4, 4)
             if row in self.index.overlaps:
-                p.fillRect(a, bottom + 2, b - a, 2, QColor('#ff946e'))
+                p.fillRect(a, bottom + 2, b - a, 2, QColor('#ffba65'))
             if rect.width() > 18:
-                p.setPen(QColor('#0c2730' if selected else '#e4edf6'))
+                p.setPen(QColor('#ffffff' if selected else '#f0e8e8'))
                 text = f'{row + 1}   {e.plaintext.replace(chr(10), " ")}'
                 p.drawText(rect.adjusted(7, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter,
                            p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, rect.width() - 12))
         if self.active in rows:
             for time in self.bounds(self.active):
                 x = self.x(time)
-                p.fillRect(x - 1, self.ruler, 2, self.height() - self.ruler, QColor('#59e6ca'))
-                p.fillRect(x - 4, self.ruler, 8, 6, QColor('#59e6ca'))
+                p.fillRect(x - 1, self.ruler, 2, self.height() - self.ruler, QColor('#ff5446'))
+                p.fillRect(x - 4, self.ruler, 8, 6, QColor('#ff5446'))
         if self.preview and (not self.drag or self.drag[0] == 'new'):
             a, b = map(self.x, self.preview)
-            p.fillRect(a, self.ruler, b - a, self.height() - self.ruler, QColor(255, 191, 82, 55))
-            p.setPen(QPen(QColor('#ffbf52'), 2))
+            p.fillRect(a, self.ruler, b - a, self.height() - self.ruler, QColor(255, 75, 57, 38))
+            # drawRect also fills with the last clip brush unless explicitly disabled.
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor('#ffb7a8'), 2))
             p.drawRect(a, self.ruler, b - a, self.height() - self.ruler - 1)
         x = self.x(self.position)
         if 0 <= x <= self.width():
-            p.fillRect(x - 1, 0, 2, self.height(), QColor('#ff805f'))
-            p.fillRect(x - 5, 0, 10, 6, QColor('#ff805f'))
+            p.fillRect(x - 1, 0, 2, self.height(), QColor('#fff2e8'))
+            p.fillRect(x - 5, 0, 10, 6, QColor('#fff2e8'))
         p.end()
 
     def hit(self, point):
@@ -251,7 +253,7 @@ class Timeline(QWidget):
         if kind == 'new':
             self.create.adjustSize()
             x = (self.x(a) + self.x(b) - self.create.width()) // 2
-            self.create.move(max(0, min(self.width() - self.create.width(), x)), self.ruler + 3)
+            self.create.move(max(0, min(self.width() - self.create.width(), x)), 2)
             self.create.show()
         else:
             self.cancel()

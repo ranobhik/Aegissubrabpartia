@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 DEST = HERE.parent / 'out' / 'Rabpartia'
@@ -28,7 +29,7 @@ def build():
     (runtime / 'python312._pth').write_text('.\nDLLs\nLib\nLib/site-packages\n..\nimport site\n', encoding='ascii')
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
-    for name in ('Start.cmd', 'main.py', 'theme.qss', 'media.py', 'timeline.py', 'subtitles.py',
+    for name in ('Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
                  'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
@@ -38,6 +39,11 @@ def build():
     archive = shutil.make_archive(str(DEST.parent / 'Rabpartia-Windows-x64'), 'zip',
                                   root_dir=DEST.parent, base_dir=DEST.name)
     print(archive)
+    # The existing 1-1 runtime is compatible while the dependency pins match.
+    with zipfile.ZipFile(DEST.parent / 'Rabpartia-Update.zip', 'w', zipfile.ZIP_DEFLATED) as update:
+        for item in sorted(DEST.iterdir()):
+            if item.is_file():
+                update.write(item, f'Rabpartia/{item.name}')
 
 
 if __name__ == '__main__':

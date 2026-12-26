@@ -2,12 +2,14 @@
 from dataclasses import replace
 from pathlib import Path
 import sys
+from threading import Condition
 import time
 
+import av
 import pysubs2
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QRegularExpression, QSignalBlocker,
                             QThread, QTime, QTimer, Qt, QUrl, Signal)
-from PySide6.QtGui import (QAction, QColor, QFont, QImage, QKeySequence, QPainter,
+from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter,
                            QRegularExpressionValidator, QUndoCommand, QUndoStack)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog,
@@ -15,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollBar, QSlider,
                                QSplitter, QTableView, QTimeEdit, QVBoxLayout, QWidget)
 
-from media import envelope
+from media import FrameReader, envelope
 from subtitles import MAX_MS, TimeIndex, clock, read, snap, split_line, write
 from timeline import Timeline
 
@@ -39,6 +41,50 @@ class AudioJob(QThread):
             self.result.emit(None, f'Не удалось прочитать звук: {exc}')
 
 
+class VideoJob(QThread):
+    """Decode only the most recent pending request, away from the GUI thread."""
+    ready = Signal(int, QImage)
+    failed = Signal(str)
+
+    def __init__(self, path, parent):
+        super().__init__(parent)
+        self.path = path
+        self.condition = Condition()
+        self.pending = None
+
+    def request(self, ms):
+        with self.condition:
+            self.pending = ms
+            self.condition.notify()
+
+    def stop(self):
+        self.requestInterruption()
+        with self.condition:
+            self.condition.notify()
+
+    def run(self):
+        try:
+            with av.open(str(self.path)) as media:
+                if not media.streams.video:
+                    return  # audio-only recording
+                reader = FrameReader(media)
+                while not self.isInterruptionRequested():
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.pending is not None or self.isInterruptionRequested())
+                        if self.isInterruptionRequested():
+                            return
+                        ms, self.pending = self.pending, None
+                    pixels = reader.at(ms, self.isInterruptionRequested)
+                    if pixels is not None:
+                        h, w, _ = pixels.shape
+                        image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format.Format_RGB888)
+                        # The numpy buffer belongs to this thread, not the GUI.
+                        self.ready.emit(ms, image.copy())
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(f'Не удалось прочитать видеокадр: {exc}')
+
+
 class Preview(QWidget):
     def __init__(self):
         super().__init__()
@@ -46,16 +92,16 @@ class Preview(QWidget):
         self.caption = self.name = ''
         self.setMinimumHeight(100)
 
-    def frame(self, frame):
-        if frame.isValid():
-            self.image = frame.toImage()
+    def show_image(self, image):
+        if not image.isNull():
+            self.image = image
             self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#090d13'))
+        p.fillRect(self.rect(), QColor('#0d0b0c'))
         if self.image.isNull():
-            p.setPen(QColor('#91a4be'))
+            p.setPen(QColor('#bdb3b3'))
             p.setFont(QFont('Segoe UI', 12))
             p.drawText(self.rect().adjusted(18, 0, -18, -32), Qt.AlignmentFlag.AlignCenter,
                        self.name or 'Перетащите сюда видео, аудио или субтитры')
@@ -147,6 +193,7 @@ class Change(QUndoCommand):
 class Editor(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setWindowIcon(QIcon(str(HERE / 'logo.png')))
         self.setAcceptDrops(True)
         self.resize(1240, 890)
         self.model = Lines()
@@ -166,7 +213,9 @@ class Editor(QMainWindow):
         self.sink = QVideoSink(self)
         self.player.setVideoSink(self.sink)
         self.preview = Preview()
-        self.sink.videoFrameChanged.connect(self.preview.frame)
+        self.video_job = None
+        self.last_live_frame = 0
+        self.sink.videoFrameChanged.connect(self.live_frame)
         self.seek_timer = QTimer(self, singleShot=True, interval=33)
         self.seek_timer.timeout.connect(self.flush_seek)
         self.make_ui()
@@ -200,7 +249,11 @@ class Editor(QMainWindow):
         layout.setContentsMargins(12, 8, 12, 6)
         layout.setSpacing(6)
         bar = QHBoxLayout()
-        logo = QLabel('R /  Rabpartia')
+        emblem = QLabel()
+        emblem.setPixmap(self.windowIcon().pixmap(38, 38))
+        emblem.setToolTip('Рабочая партия')
+        bar.addWidget(emblem)
+        logo = QLabel('Rabpartia')
         logo.setObjectName('brand')
         bar.addWidget(logo)
         bar.addSpacing(12)
@@ -369,7 +422,27 @@ class Editor(QMainWindow):
             self.scroll.setPageStep(page)
             self.scroll.setValue(value)
 
+    def live_frame(self, frame):
+        if self.player.isPlaying() and frame.isValid():
+            image = frame.toImage()
+            if not image.isNull():
+                self.last_live_frame = time.monotonic()
+                self.preview.show_image(image)
+
+    def still_frame(self, ms, image):
+        if self.sender() is not self.video_job:
+            return
+        if self.player.isPlaying():
+            if time.monotonic() - self.last_live_frame < .35:
+                return
+        elif ms != self.wave.position and not self.wave.drag:
+            return  # an older seek completed after the final mouse release
+        self.preview.show_image(image)
+
     def on_duration(self, value):
+        # Qt loads asynchronously. A row may have been selected before metadata arrived.
+        if value and not self.player.isPlaying() and self.wave.position:
+            self.player.setPosition(min(value - 1, self.wave.position))
         self.wave.duration = max(value, 10 * len(self.wave.peaks) if self.wave.peaks is not None else 0)
         self.wave.scroll(self.wave.offset)
         self.refresh_preview()
@@ -398,7 +471,11 @@ class Editor(QMainWindow):
     def flush_seek(self):
         self.seek_timer.stop()
         ms, self.pending_seek = self.pending_seek, None
-        if ms is not None and self.player.duration():
+        if ms is None:
+            return
+        if self.video_job:
+            self.video_job.request(ms)
+        if self.player.duration():
             target = min(ms, self.player.duration() - 1)
             if target != self.player.position():
                 self.player.setPosition(target)
@@ -409,6 +486,9 @@ class Editor(QMainWindow):
         if self.stop_at is not None and ms >= self.stop_at:
             self.seek(self.stop_at)
             return
+        if self.video_job and time.monotonic() - self.last_live_frame > .35:
+            # Fallback when a Windows video surface cannot supply CPU images.
+            self.video_job.request(ms)
         self.wave.position = ms
         self.wave.reveal(ms)
         self.refresh_preview()
@@ -442,15 +522,28 @@ class Editor(QMainWindow):
         if name:
             self.open_media(Path(name))
 
-    def open_media(self, path):
+    def stop_jobs(self):
         for job in self.jobs:
-            job.requestInterruption()
+            if isinstance(job, VideoJob):
+                job.stop()
+            else:
+                job.requestInterruption()
+
+    def open_media(self, path):
+        self.stop_jobs()
         self.wave.cancel()
         self.wave.peaks = self.wave.cached = None
         self.player.stop()
         self.preview.image = QImage()
         self.preview.name = path.name
         self.preview.update()
+        self.last_live_frame = 0
+        self.video_job = VideoJob(path, self)
+        self.jobs.append(self.video_job)
+        self.video_job.ready.connect(self.still_frame)
+        self.video_job.failed.connect(self.alert)
+        self.video_job.finished.connect(self.job_finished)
+        self.video_job.start()
         self.player.setSource(QUrl.fromLocalFile(str(path.resolve())))
         self.seek(0)
         self.wave.scroll(0)
@@ -465,6 +558,8 @@ class Editor(QMainWindow):
     def job_finished(self):
         job = self.sender()
         self.jobs.remove(job)
+        if job is self.video_job:
+            self.video_job = None
         if job is self.current_job:
             self.current_job = None
         job.deleteLater()
@@ -716,8 +811,7 @@ class Editor(QMainWindow):
             event.ignore()
             return
         self.player.stop()
-        for job in self.jobs:
-            job.requestInterruption()
+        self.stop_jobs()
         for job in self.jobs:
             if not job.wait(2000):
                 event.ignore()

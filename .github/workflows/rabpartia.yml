@@ -40,6 +40,6 @@ jobs:
           $zip = 'out/Rabpartia-Windows-x64.zip'
           $tag = "rabpartia-$env:GITHUB_RUN_NUMBER-$env:GITHUB_RUN_ATTEMPT"
           $digest = (Get-FileHash $zip -Algorithm SHA256).Hash
-          gh release create $tag $zip --target $env:GITHUB_SHA --latest `
+          gh release create $tag $zip 'out/Rabpartia-Update.zip' --target $env:GITHUB_SHA --latest `
             --title "Rabpartia · Windows x64 ($tag)" `
-            --notes "Скачайте Rabpartia-Windows-x64.zip, распакуйте целиком и запустите Rabpartia/Start.cmd. Python и библиотеки уже внутри. Не скачивайте Source code вместо программы. Первая версия редактора, без цифровой подписи. SHA-256: $digest"
+            --notes "Первая установка: Rabpartia-Windows-x64.zip. Распакуйте целиком и запустите Rabpartia/Start.cmd. Обновление для установленной версии с тем же runtime: закройте редактор и распакуйте Rabpartia-Update.zip поверх старой папки с заменой файлов. Не удаляйте runtime и data. Сборка без цифровой подписи. SHA-256 полного архива: $digest"
