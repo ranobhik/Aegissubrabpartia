@@ -30,7 +30,13 @@
 
 #include "audio_display.h"
 
+#include "ass_dialogue.h"
+#include "ass_file.h"
+#include "async_video_provider.h"
 #include "audio_controller.h"
+#include "audio_karaoke.h"
+#include "selection_controller.h"
+#include "text_selection_controller.h"
 #include "audio_renderer.h"
 #include "audio_renderer_spectrum.h"
 #include "audio_renderer_waveform.h"
@@ -50,6 +56,7 @@
 
 #include <algorithm>
 
+#include <wx/button.h>
 #include <wx/dcbuffer.h>
 #include <wx/mousestate.h>
 
@@ -570,7 +577,7 @@ public:
 };
 
 AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::Context *context)
-: wxWindow(parent, -1, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS|wxBORDER_SIMPLE)
+: wxWindow(parent, -1, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS|wxBORDER_SIMPLE|wxCLIP_CHILDREN)
 , audio_open_connection(context->project->AddAudioProviderListener(&AudioDisplay::OnAudioOpen, this))
 , context(context)
 , audio_renderer(agi::make_unique<AudioRenderer>())
@@ -586,6 +593,13 @@ AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::C
 	SetBackgroundStyle(wxBG_STYLE_PAINT);
 	SetThemeEnabled(false);
 
+	SetToolTip(_("Ctrl+Shift+drag: select a subtitle range. Esc: cancel."));
+	create_subtitle = new wxButton(this, wxID_ANY, _("Create subtitle"));
+	create_subtitle->Hide();
+	create_subtitle->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ConfirmRange(); });
+	Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent&) {
+		CancelRange();
+	});
 	Bind(wxEVT_LEFT_DOWN, &AudioDisplay::OnMouseEvent, this);
 	Bind(wxEVT_MIDDLE_DOWN, &AudioDisplay::OnMouseEvent, this);
 	Bind(wxEVT_RIGHT_DOWN, &AudioDisplay::OnMouseEvent, this);
@@ -603,6 +617,9 @@ AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::C
 	Bind(wxEVT_KEY_DOWN, &AudioDisplay::OnKeyDown, this);
 	scroll_timer.Bind(wxEVT_TIMER, &AudioDisplay::OnScrollTimer, this);
 	load_timer.Bind(wxEVT_TIMER, &AudioDisplay::OnLoadTimer, this);
+	preview_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+		if (range_anchor >= 0 && HasCapture()) PreviewRange();
+	});
 }
 
 AudioDisplay::~AudioDisplay()
@@ -623,6 +640,7 @@ void AudioDisplay::ScrollPixelToLeft(int pixel_position)
 	if (pixel_position < 0)
 		pixel_position = 0;
 
+	if (scroll_left != pixel_position) CancelRange();
 	scroll_left = pixel_position;
 	scrollbar->SetPosition(scroll_left);
 	timeline->SetPosition(scroll_left);
@@ -680,6 +698,7 @@ void AudioDisplay::SetZoomLevel(int new_zoom_level)
 	const double new_ms_per_pixel = 100.0 * base_ms_per_pixel / factor;
 
 	if (ms_per_pixel == new_ms_per_pixel) return;
+	CancelRange();
 
 	int client_width = GetClientSize().GetWidth();
 	double cursor_pos = track_cursor_pos >= 0 ? track_cursor_pos - scroll_left : client_width / 2.0;
@@ -838,7 +857,16 @@ void AudioDisplay::OnPaint(wxPaintEvent&)
 		}
 	}
 
-	if (track_cursor_pos >= 0)
+	if (range_anchor >= 0) {
+		int x1 = RelativeXFromTime(std::min(range_anchor, range_end));
+		int x2 = RelativeXFromTime(std::max(range_anchor, range_end));
+		wxColour highlight(255, 195, 50);
+		dc.SetPen(wxPen(highlight, 2));
+		dc.SetBackgroundMode(wxTRANSPARENT);
+		dc.SetBrush(wxBrush(highlight, wxBRUSHSTYLE_FDIAGONAL_HATCH));
+		dc.DrawRectangle(x1, audio_top + 1, x2 - x1 + 1, audio_height - 2);
+	}
+	else if (track_cursor_pos >= 0)
 		PaintTrackCursor(dc);
 
 	if (redraw_scrollbar)
@@ -1034,6 +1062,76 @@ void AudioDisplay::OnMouseLeave(wxMouseEvent&)
 		RemoveTrackCursor();
 }
 
+void AudioDisplay::PreviewRange() {
+	auto video_provider = context->project->VideoProvider();
+	if (!video_provider || video_provider->GetFrameCount() < 1) return;
+
+	// Use the project's timecodes, including variable frame rate and overrides.
+	auto& video = *context->videoController;
+	int frame = video.FrameAtTime(range_end, agi::vfr::EXACT);
+	frame = std::max(0, std::min(frame, video_provider->GetFrameCount() - 1));
+	if (video.IsPlaying()) video.Stop();
+	if (frame != video.GetFrameN()) video.JumpToFrame(frame);
+}
+
+void AudioDisplay::ShowRangeAction() {
+	int x1 = RelativeXFromTime(range_anchor);
+	int x2 = RelativeXFromTime(range_end);
+	agi::Time start(std::min(range_anchor, range_end)), finish(std::max(range_anchor, range_end));
+	if (std::abs(x2 - x1) < 3 || finish <= start) {
+		CancelRange();
+		return;
+	}
+
+	// Leave capture before showing the child button so it can receive clicks.
+	ReleaseMouse();
+	create_subtitle->SetToolTip(to_wx(start.GetAssFormatted() + " - " + finish.GetAssFormatted()));
+	auto size = create_subtitle->GetBestSize();
+	int left = (x1 + x2 - size.x) / 2;
+	left = std::max(0, std::min(left, GetClientSize().x - size.x));
+	create_subtitle->SetSize(left, audio_top + 3, size.x, size.y);
+	create_subtitle->Show();
+	Refresh(false);
+}
+
+void AudioDisplay::ConfirmRange() {
+	if (!create_subtitle->IsShown()) return;
+	int anchor = range_anchor;
+	int end = range_end;
+	CancelRange();
+	InsertRange(anchor, end);
+}
+
+void AudioDisplay::CancelRange() {
+	if (range_anchor < 0) return;
+	preview_timer.Stop();
+	range_anchor = -1;
+	create_subtitle->Hide();
+	if (HasCapture()) ReleaseMouse();
+	Refresh(false);
+}
+
+void AudioDisplay::InsertRange(int begin, int end) {
+	// Check again after ASS time rounding and saturation.
+	agi::Time start(std::min(begin, end)), finish(std::max(begin, end));
+	if (finish <= start) return;
+
+	auto line = new AssDialogue;
+	line->Start = start;
+	line->End = finish;
+	if (auto active = context->selectionController->GetActiveLine())
+		line->Style = active->Style;
+
+	auto& events = context->ass->Events;
+	auto pos = std::find_if(events.begin(), events.end(), [start](AssDialogue const& other) {
+		return other.Start > start;
+	});
+	events.insert(pos, *line);
+	context->ass->Commit(_("line insertion"), AssFile::COMMIT_DIAG_ADDREM);
+	context->selectionController->SetSelectionAndActive({ line }, line);
+	context->textSelectionController->FocusEditor();
+}
+
 void AudioDisplay::OnMouseEvent(wxMouseEvent& event)
 {
 	// If we have focus, we get mouse move events on Mac even when the mouse is
@@ -1048,6 +1146,44 @@ void AudioDisplay::OnMouseEvent(wxMouseEvent& event)
 		SetFocus();
 
 	const int mouse_x = event.GetPosition().x;
+
+	// Moving to the action must not start a marker edit or dismiss the preview.
+	if (create_subtitle->IsShown()) {
+		if (!event.ButtonDown()) return;
+		CancelRange();
+		if (!event.LeftDown() || !event.CmdDown() || !event.ShiftDown()) return;
+	}
+
+	// Keep Shift alone available for toggling marker snapping.
+	if (range_anchor >= 0 || (provider && !dragged_object && event.LeftDown() &&
+		event.CmdDown() && event.ShiftDown() && !context->karaoke->IsEnabled() &&
+		event.GetY() >= audio_top && event.GetY() < audio_top + audio_height)) {
+		int x = std::max(0, std::min(mouse_x, GetClientSize().x));
+		int time = std::min(GetDuration(), TimeFromRelativeX(x));
+		if (range_anchor < 0) {
+			range_anchor = range_end = time;
+			CaptureMouse();
+			PreviewRange();
+			Refresh(false);
+		}
+		else if (!HasCapture() || event.RightDown())
+			CancelRange();
+		else if (event.LeftUp()) {
+			preview_timer.Stop();
+			range_end = time;
+			PreviewRange(); // Always finish on the release position.
+			ShowRangeAction();
+		}
+		else if (time != range_end) {
+			int old_x = RelativeXFromTime(range_end);
+			range_end = time;
+			if (context->project->VideoProvider() && !preview_timer.IsRunning())
+				preview_timer.Start(33, true);
+			RefreshRect(wxRect(std::min(old_x, x) - 3, audio_top,
+				std::abs(old_x - x) + 7, audio_height), false);
+		}
+		return;
+	}
 
 	// Scroll the display after a mouse-up near one of the edges
 	if ((event.LeftUp() || event.RightUp()) && OPT_GET("Audio/Auto/Scroll")->GetBool())
@@ -1160,11 +1296,20 @@ bool AudioDisplay::ForwardMouseEvent(wxMouseEvent &event) {
 
 void AudioDisplay::OnKeyDown(wxKeyEvent& event)
 {
+	if (range_anchor >= 0 && event.GetKeyCode() == WXK_ESCAPE) {
+		CancelRange();
+		return;
+	}
+	if (create_subtitle->IsShown() && (event.GetKeyCode() == WXK_RETURN || event.GetKeyCode() == WXK_NUMPAD_ENTER)) {
+		ConfirmRange();
+		return;
+	}
 	hotkey::check("Audio", context, event);
 }
 
 void AudioDisplay::OnSize(wxSizeEvent &)
 {
+	CancelRange();
 	// We changed size, update the sub-controls' internal data and redraw
 	wxSize size = GetClientSize();
 
@@ -1201,6 +1346,7 @@ int AudioDisplay::GetDuration() const
 
 void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
 {
+	CancelRange();
 	this->provider = provider;
 
 	if (!audio_renderer_provider)
@@ -1221,6 +1367,7 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
 		if (connections.empty())
 		{
 			connections = agi::signal::make_vector({
+				context->selectionController->AddActiveLineListener(&AudioDisplay::CancelRange, this),
 				controller->AddPlaybackPositionListener(&AudioDisplay::OnPlaybackPosition, this),
 				controller->AddPlaybackStopListener(&AudioDisplay::RemoveTrackCursor, this),
 				controller->AddTimingControllerListener(&AudioDisplay::OnTimingController, this),
@@ -1248,6 +1395,7 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
 
 void AudioDisplay::OnTimingController()
 {
+	CancelRange();
 	AudioTimingController *timing_controller = controller->GetTimingController();
 	if (timing_controller)
 	{

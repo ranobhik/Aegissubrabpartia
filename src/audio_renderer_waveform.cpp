@@ -70,55 +70,65 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
 	dc.SetPen(*wxTRANSPARENT_PEN);
 	dc.DrawRectangle(rect);
 
-	// Make sure we've got a buffer to fill with audio data
-	if (!audio_buffer)
-	{
-		// Buffer for one pixel strip of audio
-		size_t buffer_needed = pixel_samples * provider->GetChannels() * provider->GetBytesPerSample();
-		audio_buffer.reset(new char[buffer_needed]);
-	}
-
-	double cur_sample = start * pixel_samples;
-
 	assert(provider->GetBytesPerSample() == 2);
 	assert(provider->GetChannels() == 1);
 
+	// Read the entire bitmap in one call instead of locking/seeking per pixel.
+	// Absolute sample boundaries also keep fractional zoom levels gapless.
+	const int64_t first = static_cast<int64_t>(start * pixel_samples);
+	const int64_t last = static_cast<int64_t>((start + rect.width) * pixel_samples);
+	audio_buffer.resize(last - first);
+	provider->GetAudio(audio_buffer.data(), first, last - first);
+
 	wxPen pen_peaks(wxPen(pal->get(0.4f)));
 	wxPen pen_avgs(wxPen(pal->get(0.7f)));
+	dc.SetPen(pen_peaks);
 
 	for (int x = 0; x < rect.width; ++x)
 	{
-		provider->GetAudio(audio_buffer.get(), (int64_t)cur_sample, (int64_t)pixel_samples);
-		cur_sample += pixel_samples;
+		const auto begin = static_cast<int64_t>((start + x) * pixel_samples) - first;
+		const auto end = static_cast<int64_t>((start + x + 1) * pixel_samples) - first;
 
 		int peak_min = 0, peak_max = 0;
 		int64_t avg_min_accum = 0, avg_max_accum = 0;
-		auto aud = reinterpret_cast<const int16_t *>(audio_buffer.get());
-		for (int si = pixel_samples; si > 0; --si, ++aud)
-		{
-			if (*aud > 0)
-			{
-				peak_max = std::max(peak_max, (int)*aud);
-				avg_max_accum += *aud;
+		// The default peak-only view needs neither sums nor sign branches.
+		if (!render_averages) {
+			for (auto i = begin; i < end; ++i) {
+				int sample = audio_buffer[i];
+				peak_min = std::min(peak_min, sample);
+				peak_max = std::max(peak_max, sample);
 			}
-			else
-			{
-				peak_min = std::min(peak_min, (int)*aud);
-				avg_min_accum += *aud;
+		}
+		else {
+			// 65536 signed 16-bit samples fit even in the worst-case negative
+			// 32-bit sum. Widen only once per chunk at very low zoom levels.
+			for (auto pos = begin; pos < end; ) {
+				const auto limit = std::min(end, pos + 65536);
+				int low = 0, high = 0;
+				for (; pos < limit; ++pos) {
+					int sample = audio_buffer[pos];
+					peak_min = std::min(peak_min, sample);
+					peak_max = std::max(peak_max, sample);
+					low += std::min(0, sample);
+					high += std::max(0, sample);
+				}
+				avg_min_accum += low;
+				avg_max_accum += high;
 			}
 		}
 
 		// midpoint is half height
 		peak_min = std::max((int)(peak_min * amplitude_scale * midpoint) / 0x8000, -midpoint);
 		peak_max = std::min((int)(peak_max * amplitude_scale * midpoint) / 0x8000, midpoint);
-		int avg_min = std::max((int)(avg_min_accum * amplitude_scale * midpoint / pixel_samples) / 0x8000, -midpoint);
-		int avg_max = std::min((int)(avg_max_accum * amplitude_scale * midpoint / pixel_samples) / 0x8000, midpoint);
 
-		dc.SetPen(pen_peaks);
 		dc.DrawLine(x, midpoint - peak_max, x, midpoint - peak_min);
-		if (render_averages) {
+		if (render_averages && end > begin) {
+			double scale = amplitude_scale * midpoint / (end - begin) / 0x8000;
+			int avg_min = std::max(int(avg_min_accum * scale), -midpoint);
+			int avg_max = std::min(int(avg_max_accum * scale), midpoint);
 			dc.SetPen(pen_avgs);
 			dc.DrawLine(x, midpoint - avg_max, x, midpoint - avg_min);
+			dc.SetPen(pen_peaks);
 		}
 	}
 

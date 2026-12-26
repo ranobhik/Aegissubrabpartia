@@ -140,6 +140,14 @@ msgstr "Сдвиг по времени"
 msgid "&Frames: "
 msgstr "&Кадры:"
 
+#: ../src/audio_display.cpp
+msgid "Create subtitle"
+msgstr "Создать саб"
+
+#: ../src/audio_display.cpp
+msgid "Ctrl+Shift+drag: select a subtitle range. Esc: cancel."
+msgstr "Ctrl+Shift и перетаскивание: выделить фрагмент для саба. Esc: отменить."
+
 #: ../src/dialog_shift_times.cpp:117
 msgid "Shift by frames"
 msgstr "Сдвиг по кадрам"

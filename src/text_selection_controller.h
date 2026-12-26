@@ -39,6 +39,7 @@ public:
 	int GetSelectionEnd() const { return selection_end; }
 	int GetInsertionPoint() const { return insertion_point; }
 
+	void FocusEditor();
 	void SetControl(wxStyledTextCtrl *ctrl);
 	~TextSelectionController();
 

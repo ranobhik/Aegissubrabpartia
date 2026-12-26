@@ -42,6 +42,7 @@
 namespace agi { class AudioProvider; }
 namespace agi { struct Context; }
 
+class wxButton;
 class AudioController;
 class AudioRenderer;
 class AudioRendererBitmapProvider;
@@ -123,6 +124,18 @@ class AudioDisplay: public wxWindow {
 
 	/// Height of main audio area in pixels
 	int audio_height = 0;
+
+	// Independent of timing markers: previewing a range never edits the active line.
+	int range_anchor = -1;
+	int range_end = 0;
+	wxButton *create_subtitle = nullptr;
+	// Coalesce mouse moves; range_end always contains the newest timestamp.
+	wxTimer preview_timer;
+	void PreviewRange();
+	void ShowRangeAction();
+	void ConfirmRange();
+	void CancelRange();
+	void InsertRange(int begin, int end);
 
 	/// Width of the audio marker feet in pixels
 	static const int foot_size = 6;
