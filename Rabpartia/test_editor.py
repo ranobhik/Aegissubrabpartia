@@ -2,16 +2,46 @@
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 import wave
 
+import av
 import numpy as np
 import pysubs2
-from media import envelope
+from media import FrameReader, envelope
 from subtitles import TimeIndex, read, split_line, write
 
 
+def make_movie(path):
+    # A seekable H.264 Matroska fixture: red, then green, then blue.
+    with av.open(str(path), 'w') as movie:
+        stream = movie.add_stream('libx264', rate=10)
+        stream.width, stream.height = 160, 90
+        stream.pix_fmt = 'yuv420p'
+        stream.gop_size = 12
+        for i in range(30):
+            pixels = np.zeros((90, 160, 3), dtype=np.uint8)
+            pixels[:, :, i // 10] = 240
+            frame = av.VideoFrame.from_ndarray(pixels, format='rgb24')
+            for packet in stream.encode(frame):
+                movie.mux(packet)
+        for packet in stream.encode():
+            movie.mux(packet)
+
+
 class Core(unittest.TestCase):
+    def test_mkv_frames(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Тест [1080].mkv'
+            make_movie(path)
+            with av.open(str(path)) as movie:
+                reader = FrameReader(movie)
+                for pos in (0, 2450, 720, 1050, 1570, 0, 2980):
+                    rgb = reader.at(pos)
+                    self.assertEqual(int(rgb[40, 60].argmax()), pos // 1000)
+                self.assertIsNone(reader.at(0, lambda: True))
+
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as folder:
             srt = Path(folder) / 'Сцена 01.srt'
@@ -74,6 +104,35 @@ class Desktop(unittest.TestCase):
         if (Path.cwd() / 'runtime').is_dir():
             assert HERE == Path.cwd(), 'Test the packaged editor, not the source checkout'
 
+    def test_paused_video(self):
+        from main import Editor
+        from PySide6.QtCore import QUrl
+        from PySide6.QtTest import QTest
+        with tempfile.TemporaryDirectory() as folder:
+            movie = Path(folder) / 'Сцена [AVC].mkv'
+            make_movie(movie)
+            ui = Editor()
+            ui.show()
+            try:
+                self.assertFalse(ui.windowIcon().isNull())
+                ui.open_media(movie)
+                for pos, channel in ((0, 0), (2380, 2), (1200, 1)):
+                    if pos:
+                        ui.seek(pos)
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        QTest.qWait(25)
+                        image = ui.preview.image
+                        if not image.isNull() and image.pixelColor(50, 40).getRgb()[channel] > 200:
+                            break
+                    else:
+                        self.fail(f'No paused video frame at {pos} ms')
+                    self.assertFalse(ui.player.isPlaying())
+            finally:
+                ui.player.setSource(QUrl())
+                ui.close()
+                self.app.processEvents()
+
     def test_workflow(self):
         from main import Editor
         from PySide6.QtCore import QPoint, Qt
@@ -100,6 +159,14 @@ class Desktop(unittest.TestCase):
         drag(100, 300)
         timeline.create.click()
         self.assertEqual((ui.lines[0].start, ui.lines[0].end), (1000, 3000))
+        # A prior selected clip must not turn the preview into a solid rectangle.
+        drag(150, 240)
+        self.assertLess(timeline.create.geometry().bottom(), timeline.ruler)
+        image = timeline.grab().toImage()
+        middle = (timeline.ruler + timeline.height() - timeline.track) // 2
+        self.assertGreater(image.pixelColor(175, middle).red(),
+                           image.pixelColor(175, timeline.ruler + 4).red() + 80)
+        timeline.cancel()
         ui.text.setPlainText('Два слова')
         ui.edit_field('name', 'Оля')
         drag(300, 330)

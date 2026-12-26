@@ -49,3 +49,46 @@ def envelope(path, cancelled=lambda: False):
     if cancelled():
         return None
     return np.minimum(peaks[:used], 1.0)
+
+
+class FrameReader:
+    """Read still frames without relying on Qt playback having started.
+
+    Owned by a single worker. Keep a lookahead frame to select by timestamp
+    rather than assuming a constant frame rate or seeking on every mouse move.
+    """
+    def __init__(self, media):
+        self.media = media
+        self.stream = media.streams.video[0]
+        self.origin = (media.start_time or 0) / av.time_base
+        self.frames = iter(media.decode(self.stream))
+        self.current = self.following = None
+        self.last_target = self.origin
+
+    def at(self, ms, cancelled=lambda: False):
+        target = self.origin + ms / 1000
+        backwards = self.current is not None and target < self.current.time - 1e-7
+        if backwards or target > self.last_target + .75:
+            # Seek backwards to a keyframe, then decode up to the requested PTS.
+            self.media.seek(int(target / self.stream.time_base), stream=self.stream, backward=True)
+            self.frames = iter(self.media.decode(self.stream))
+            self.current = self.following = None
+        self.last_target = target
+        while not cancelled():
+            if self.following is None:
+                self.following = next(self.frames, None)
+                if self.following is None:
+                    break
+                if self.following.time is None:
+                    self.following = None
+                    continue
+            if self.current is not None and self.following.time > target + 1e-7:
+                break
+            self.current, self.following = self.following, None
+        if cancelled() or self.current is None:
+            return None
+        # Cap conversion cost for 4K sources; the editor only displays a preview.
+        width = min(1920, self.current.width)
+        height = max(1, round(self.current.height * width / self.current.width))
+        rgb = self.current.reformat(width=width, height=height, format='rgb24')
+        return np.ascontiguousarray(rgb.to_ndarray())
