@@ -93,3 +93,9 @@ vendor/luajit/src/luajit
 /tools/.venv/
 /tools/work/
 /tools/aegisub-portable/
+
+# Rabpartia portable runtime and local session data
+/Rabpartia/runtime/
+/Rabpartia/.venv/
+/Rabpartia/data/
+/Rabpartia/__pycache__/

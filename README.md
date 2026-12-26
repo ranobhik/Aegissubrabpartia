@@ -1,3 +1,11 @@
+# Rabpartia · субтитры для дубляжа
+
+**[Скачать версию для Windows x64 из Releases](https://github.com/ranobhik/Aegissubrabpartia/releases)** → выберите **Rabpartia-Windows-x64.zip** → распакуйте целиком → запустите **Rabpartia\Start.cmd**. Готовый архив публикуется после успешного тестирования. **Code → Download ZIP** скачивает только исходники.
+
+Видеопредпросмотр, волна, редактируемые блоки реплик, поиск по актёрам, тайминг и работа с ASS/SRT. [Инструкция](Rabpartia/README.md) · [Исходники на Python](Rabpartia/) · [Состояние сборки](https://github.com/ranobhik/Aegissubrabpartia/actions/workflows/rabpartia.yml).
+
+---
+
 # Aegisub Timeline для Windows x64
 
 ### Скачать готовую программу

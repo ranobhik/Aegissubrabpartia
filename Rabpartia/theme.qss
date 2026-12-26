@@ -1,0 +1,35 @@
+QWidget { background: #151c27; color: #e1e8f3; font: 13px 'Segoe UI'; }
+QMenuBar, QMenu, QMenuBar::item { background: #10161f; }
+QMenuBar::item, QMenu::item { padding: 5px 12px; }
+QMenu::item:selected, QMenuBar::item:selected { background: #294856; }
+QLabel#brand { color: #64e5c9; font: bold 20px 'Segoe UI'; padding-right: 10px; }
+QLabel#muted { color: #9caec6; padding-left: 8px; }
+QLabel#time { font: bold 13px 'Consolas'; color: #82e5d4; padding: 0 6px; }
+QPushButton, QComboBox, QTimeEdit, QLineEdit, QPlainTextEdit {
+    border: 1px solid #334359; border-radius: 5px; padding: 5px 9px; background: #202b3a;
+    selection-background-color: #236758;
+}
+QPushButton:hover { background: #314258; }
+QPushButton:pressed { background: #1c3344; }
+QPushButton#primary { background: #61dfc4; color: #0b2627; font-weight: bold; border-color: #61dfc4; }
+QPushButton#primary:hover { background: #83f3d8; }
+QPlainTextEdit, QTimeEdit, QLineEdit { background: #101721; }
+QPlainTextEdit { font: 16px 'Segoe UI'; }
+QTimeEdit { font: 13px 'Consolas'; padding-right: 3px; }
+QLineEdit:focus, QPlainTextEdit:focus, QTimeEdit:focus { border-color: #54c9b3; }
+QWidget:disabled { color: #758297; }
+QHeaderView::section { background: #253244; border: 0; padding: 6px; color: #bdcde2; font-weight: bold; }
+QTableView { border: 1px solid #2c384a; background: #111922; alternate-background-color: #17212e;
+    selection-background-color: #23504e; selection-color: #f0fffc; outline: 0; }
+QTableView::item { padding: 0 6px; }
+QSplitter::handle { background: #2d3e52; height: 4px; }
+QSplitter::handle:hover { background: #65dbc6; }
+QScrollBar { background: #0e141d; border: none; }
+QScrollBar:horizontal { height: 12px; }
+QScrollBar:vertical { width: 12px; }
+QScrollBar::handle { background: #435871; border-radius: 5px; min-width: 22px; min-height: 22px; }
+QScrollBar::handle:hover { background: #5b7999; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QSlider::groove:horizontal { background: #41516a; height: 4px; }
+QSlider::handle:horizontal { background: #60ddc4; margin: -4px 0; width: 12px; border-radius: 6px; }
+QStatusBar::item { border: 0; }
