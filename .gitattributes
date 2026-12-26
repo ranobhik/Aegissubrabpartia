@@ -1,0 +1,3 @@
+# Preserve Windows batch files and the literal context lines of the export patch.
+*.cmd -text whitespace=cr-at-eol
+tools/windows-timeline.diff -text -whitespace linguist-generated=true

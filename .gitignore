@@ -88,3 +88,8 @@ vendor/luajit/src/luajit
 
 .nuget
 .vs
+
+# Local Windows build and portable user settings
+/tools/.venv/
+/tools/work/
+/tools/aegisub-portable/
