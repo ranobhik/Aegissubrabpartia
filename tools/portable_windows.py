@@ -12,6 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 BASE = '19b90f69f6021ea6885271d18edd834e173d8224'
 UPSTREAM = 'b8896988512daa1cc4577182c9d1732afbf0d628'
+EXPORT_PATCH = Path(__file__).with_name('windows-timeline.diff')
 FILES = ['audio_display.cpp', 'audio_display.h', 'audio_renderer_waveform.cpp',
          'audio_renderer_waveform.h', 'frame_main.cpp', 'frame_main.h',
          'text_selection_controller.cpp', 'text_selection_controller.h',
@@ -19,6 +20,16 @@ FILES = ['audio_display.cpp', 'audio_display.h', 'audio_renderer_waveform.cpp',
 
 
 def changes():
+    # GitHub's Download ZIP and shallow clones have no base commit. Never
+    # diff an enclosing checkout if the downloaded folder is inside one.
+    if not (ROOT / '.git').exists() or subprocess.run(
+            ['git', 'cat-file', '-e', BASE + '^{commit}'], cwd=ROOT,
+            stderr=subprocess.DEVNULL).returncode:
+        return EXPORT_PATCH.read_bytes()
+    return local_changes()
+
+
+def local_changes():
     # Include local edits too. Never silently build an unmodified upstream binary.
     patch = subprocess.check_output([
         'git', 'diff', '--no-ext-diff', '--no-color', '-U1', BASE, '--',
@@ -105,7 +116,12 @@ if __name__ == '__main__':
     parser.add_argument('source', nargs='?', type=Path, help='Windows build directory')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--kit', type=Path, help='Export a standalone local build kit')
+    parser.add_argument('--refresh-export', action='store_true',
+                        help='Update the patch shipped in GitHub source ZIPs from a full clone')
     args = parser.parse_args()
+    if args.refresh_export:
+        EXPORT_PATCH.write_bytes(local_changes())
+        parser.exit()
     if args.kit:
         with zipfile.ZipFile(args.kit, 'w', zipfile.ZIP_DEFLATED) as kit:
             for name in ('Start.cmd', 'Build.cmd', 'portable_windows.py', 'WINDOWS-RU.md'):

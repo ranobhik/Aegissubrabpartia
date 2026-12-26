@@ -1,0 +1,424 @@
+diff --git a/po/ru.po b/po/ru.po
+index 4dcf52c..b52c43c 100644
+--- a/po/ru.po
++++ b/po/ru.po
+@@ -142,2 +142,10 @@ msgstr "&Кадры:"
+ 
++#: ../src/audio_display.cpp
++msgid "Create subtitle"
++msgstr "Создать саб"
++
++#: ../src/audio_display.cpp
++msgid "Ctrl+Shift+drag: select a subtitle range. Esc: cancel."
++msgstr "Ctrl+Shift и перетаскивание: выделить фрагмент для саба. Esc: отменить."
++
+ #: ../src/dialog_shift_times.cpp:117
+diff --git a/src/audio_display.cpp b/src/audio_display.cpp
+index 2041715..25cd135 100644
+--- a/src/audio_display.cpp
++++ b/src/audio_display.cpp
+@@ -32,3 +32,9 @@
+ 
++#include "ass_dialogue.h"
++#include "ass_file.h"
++#include "async_video_provider.h"
+ #include "audio_controller.h"
++#include "audio_karaoke.h"
++#include "selection_controller.h"
++#include "text_selection_controller.h"
+ #include "audio_renderer.h"
+@@ -52,2 +58,3 @@
+ 
++#include <wx/button.h>
+ #include <wx/dcbuffer.h>
+@@ -572,3 +579,3 @@ public:
+ AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::Context *context)
+-: wxWindow(parent, -1, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS|wxBORDER_SIMPLE)
++: wxWindow(parent, -1, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS|wxBORDER_SIMPLE|wxCLIP_CHILDREN)
+ , audio_open_connection(context->project->AddAudioProviderListener(&AudioDisplay::OnAudioOpen, this))
+@@ -588,2 +595,9 @@ AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::C
+ 
++	SetToolTip(_("Ctrl+Shift+drag: select a subtitle range. Esc: cancel."));
++	create_subtitle = new wxButton(this, wxID_ANY, _("Create subtitle"));
++	create_subtitle->Hide();
++	create_subtitle->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ConfirmRange(); });
++	Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent&) {
++		CancelRange();
++	});
+ 	Bind(wxEVT_LEFT_DOWN, &AudioDisplay::OnMouseEvent, this);
+@@ -605,2 +619,5 @@ AudioDisplay::AudioDisplay(wxWindow *parent, AudioController *controller, agi::C
+ 	load_timer.Bind(wxEVT_TIMER, &AudioDisplay::OnLoadTimer, this);
++	preview_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
++		if (range_anchor >= 0 && HasCapture()) PreviewRange();
++	});
+ }
+@@ -625,2 +642,3 @@ void AudioDisplay::ScrollPixelToLeft(int pixel_position)
+ 
++	if (scroll_left != pixel_position) CancelRange();
+ 	scroll_left = pixel_position;
+@@ -682,2 +700,3 @@ void AudioDisplay::SetZoomLevel(int new_zoom_level)
+ 	if (ms_per_pixel == new_ms_per_pixel) return;
++	CancelRange();
+ 
+@@ -840,3 +859,12 @@ void AudioDisplay::OnPaint(wxPaintEvent&)
+ 
+-	if (track_cursor_pos >= 0)
++	if (range_anchor >= 0) {
++		int x1 = RelativeXFromTime(std::min(range_anchor, range_end));
++		int x2 = RelativeXFromTime(std::max(range_anchor, range_end));
++		wxColour highlight(255, 195, 50);
++		dc.SetPen(wxPen(highlight, 2));
++		dc.SetBackgroundMode(wxTRANSPARENT);
++		dc.SetBrush(wxBrush(highlight, wxBRUSHSTYLE_FDIAGONAL_HATCH));
++		dc.DrawRectangle(x1, audio_top + 1, x2 - x1 + 1, audio_height - 2);
++	}
++	else if (track_cursor_pos >= 0)
+ 		PaintTrackCursor(dc);
+@@ -1036,2 +1064,72 @@ void AudioDisplay::OnMouseLeave(wxMouseEvent&)
+ 
++void AudioDisplay::PreviewRange() {
++	auto video_provider = context->project->VideoProvider();
++	if (!video_provider || video_provider->GetFrameCount() < 1) return;
++
++	// Use the project's timecodes, including variable frame rate and overrides.
++	auto& video = *context->videoController;
++	int frame = video.FrameAtTime(range_end, agi::vfr::EXACT);
++	frame = std::max(0, std::min(frame, video_provider->GetFrameCount() - 1));
++	if (video.IsPlaying()) video.Stop();
++	if (frame != video.GetFrameN()) video.JumpToFrame(frame);
++}
++
++void AudioDisplay::ShowRangeAction() {
++	int x1 = RelativeXFromTime(range_anchor);
++	int x2 = RelativeXFromTime(range_end);
++	agi::Time start(std::min(range_anchor, range_end)), finish(std::max(range_anchor, range_end));
++	if (std::abs(x2 - x1) < 3 || finish <= start) {
++		CancelRange();
++		return;
++	}
++
++	// Leave capture before showing the child button so it can receive clicks.
++	ReleaseMouse();
++	create_subtitle->SetToolTip(to_wx(start.GetAssFormatted() + " - " + finish.GetAssFormatted()));
++	auto size = create_subtitle->GetBestSize();
++	int left = (x1 + x2 - size.x) / 2;
++	left = std::max(0, std::min(left, GetClientSize().x - size.x));
++	create_subtitle->SetSize(left, audio_top + 3, size.x, size.y);
++	create_subtitle->Show();
++	Refresh(false);
++}
++
++void AudioDisplay::ConfirmRange() {
++	if (!create_subtitle->IsShown()) return;
++	int anchor = range_anchor;
++	int end = range_end;
++	CancelRange();
++	InsertRange(anchor, end);
++}
++
++void AudioDisplay::CancelRange() {
++	if (range_anchor < 0) return;
++	preview_timer.Stop();
++	range_anchor = -1;
++	create_subtitle->Hide();
++	if (HasCapture()) ReleaseMouse();
++	Refresh(false);
++}
++
++void AudioDisplay::InsertRange(int begin, int end) {
++	// Check again after ASS time rounding and saturation.
++	agi::Time start(std::min(begin, end)), finish(std::max(begin, end));
++	if (finish <= start) return;
++
++	auto line = new AssDialogue;
++	line->Start = start;
++	line->End = finish;
++	if (auto active = context->selectionController->GetActiveLine())
++		line->Style = active->Style;
++
++	auto& events = context->ass->Events;
++	auto pos = std::find_if(events.begin(), events.end(), [start](AssDialogue const& other) {
++		return other.Start > start;
++	});
++	events.insert(pos, *line);
++	context->ass->Commit(_("line insertion"), AssFile::COMMIT_DIAG_ADDREM);
++	context->selectionController->SetSelectionAndActive({ line }, line);
++	context->textSelectionController->FocusEditor();
++}
++
+ void AudioDisplay::OnMouseEvent(wxMouseEvent& event)
+@@ -1051,2 +1149,40 @@ void AudioDisplay::OnMouseEvent(wxMouseEvent& event)
+ 
++	// Moving to the action must not start a marker edit or dismiss the preview.
++	if (create_subtitle->IsShown()) {
++		if (!event.ButtonDown()) return;
++		CancelRange();
++		if (!event.LeftDown() || !event.CmdDown() || !event.ShiftDown()) return;
++	}
++
++	// Keep Shift alone available for toggling marker snapping.
++	if (range_anchor >= 0 || (provider && !dragged_object && event.LeftDown() &&
++		event.CmdDown() && event.ShiftDown() && !context->karaoke->IsEnabled() &&
++		event.GetY() >= audio_top && event.GetY() < audio_top + audio_height)) {
++		int x = std::max(0, std::min(mouse_x, GetClientSize().x));
++		int time = std::min(GetDuration(), TimeFromRelativeX(x));
++		if (range_anchor < 0) {
++			range_anchor = range_end = time;
++			CaptureMouse();
++			PreviewRange();
++			Refresh(false);
++		}
++		else if (!HasCapture() || event.RightDown())
++			CancelRange();
++		else if (event.LeftUp()) {
++			preview_timer.Stop();
++			range_end = time;
++			PreviewRange(); // Always finish on the release position.
++			ShowRangeAction();
++		}
++		else if (time != range_end) {
++			int old_x = RelativeXFromTime(range_end);
++			range_end = time;
++			if (context->project->VideoProvider() && !preview_timer.IsRunning())
++				preview_timer.Start(33, true);
++			RefreshRect(wxRect(std::min(old_x, x) - 3, audio_top,
++				std::abs(old_x - x) + 7, audio_height), false);
++		}
++		return;
++	}
++
+ 	// Scroll the display after a mouse-up near one of the edges
+@@ -1162,2 +1298,10 @@ void AudioDisplay::OnKeyDown(wxKeyEvent& event)
+ {
++	if (range_anchor >= 0 && event.GetKeyCode() == WXK_ESCAPE) {
++		CancelRange();
++		return;
++	}
++	if (create_subtitle->IsShown() && (event.GetKeyCode() == WXK_RETURN || event.GetKeyCode() == WXK_NUMPAD_ENTER)) {
++		ConfirmRange();
++		return;
++	}
+ 	hotkey::check("Audio", context, event);
+@@ -1167,2 +1311,3 @@ void AudioDisplay::OnSize(wxSizeEvent &)
+ {
++	CancelRange();
+ 	// We changed size, update the sub-controls' internal data and redraw
+@@ -1203,2 +1348,3 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
+ {
++	CancelRange();
+ 	this->provider = provider;
+@@ -1223,2 +1369,3 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
+ 			connections = agi::signal::make_vector({
++				context->selectionController->AddActiveLineListener(&AudioDisplay::CancelRange, this),
+ 				controller->AddPlaybackPositionListener(&AudioDisplay::OnPlaybackPosition, this),
+@@ -1250,2 +1397,3 @@ void AudioDisplay::OnTimingController()
+ {
++	CancelRange();
+ 	AudioTimingController *timing_controller = controller->GetTimingController();
+diff --git a/src/audio_display.h b/src/audio_display.h
+index 4c8e26a..667f564 100644
+--- a/src/audio_display.h
++++ b/src/audio_display.h
+@@ -44,2 +44,3 @@ namespace agi { struct Context; }
+ 
++class wxButton;
+ class AudioController;
+@@ -126,2 +127,14 @@ class AudioDisplay: public wxWindow {
+ 
++	// Independent of timing markers: previewing a range never edits the active line.
++	int range_anchor = -1;
++	int range_end = 0;
++	wxButton *create_subtitle = nullptr;
++	// Coalesce mouse moves; range_end always contains the newest timestamp.
++	wxTimer preview_timer;
++	void PreviewRange();
++	void ShowRangeAction();
++	void ConfirmRange();
++	void CancelRange();
++	void InsertRange(int begin, int end);
++
+ 	/// Width of the audio marker feet in pixels
+diff --git a/src/audio_renderer_waveform.cpp b/src/audio_renderer_waveform.cpp
+index d5bb802..9572a3a 100644
+--- a/src/audio_renderer_waveform.cpp
++++ b/src/audio_renderer_waveform.cpp
+@@ -72,12 +72,2 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
+ 
+-	// Make sure we've got a buffer to fill with audio data
+-	if (!audio_buffer)
+-	{
+-		// Buffer for one pixel strip of audio
+-		size_t buffer_needed = pixel_samples * provider->GetChannels() * provider->GetBytesPerSample();
+-		audio_buffer.reset(new char[buffer_needed]);
+-	}
+-
+-	double cur_sample = start * pixel_samples;
+-
+ 	assert(provider->GetBytesPerSample() == 2);
+@@ -85,4 +75,12 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
+ 
++	// Read the entire bitmap in one call instead of locking/seeking per pixel.
++	// Absolute sample boundaries also keep fractional zoom levels gapless.
++	const int64_t first = static_cast<int64_t>(start * pixel_samples);
++	const int64_t last = static_cast<int64_t>((start + rect.width) * pixel_samples);
++	audio_buffer.resize(last - first);
++	provider->GetAudio(audio_buffer.data(), first, last - first);
++
+ 	wxPen pen_peaks(wxPen(pal->get(0.4f)));
+ 	wxPen pen_avgs(wxPen(pal->get(0.7f)));
++	dc.SetPen(pen_peaks);
+ 
+@@ -90,4 +88,4 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
+ 	{
+-		provider->GetAudio(audio_buffer.get(), (int64_t)cur_sample, (int64_t)pixel_samples);
+-		cur_sample += pixel_samples;
++		const auto begin = static_cast<int64_t>((start + x) * pixel_samples) - first;
++		const auto end = static_cast<int64_t>((start + x + 1) * pixel_samples) - first;
+ 
+@@ -95,14 +93,25 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
+ 		int64_t avg_min_accum = 0, avg_max_accum = 0;
+-		auto aud = reinterpret_cast<const int16_t *>(audio_buffer.get());
+-		for (int si = pixel_samples; si > 0; --si, ++aud)
+-		{
+-			if (*aud > 0)
+-			{
+-				peak_max = std::max(peak_max, (int)*aud);
+-				avg_max_accum += *aud;
++		// The default peak-only view needs neither sums nor sign branches.
++		if (!render_averages) {
++			for (auto i = begin; i < end; ++i) {
++				int sample = audio_buffer[i];
++				peak_min = std::min(peak_min, sample);
++				peak_max = std::max(peak_max, sample);
+ 			}
+-			else
+-			{
+-				peak_min = std::min(peak_min, (int)*aud);
+-				avg_min_accum += *aud;
++		}
++		else {
++			// 65536 signed 16-bit samples fit even in the worst-case negative
++			// 32-bit sum. Widen only once per chunk at very low zoom levels.
++			for (auto pos = begin; pos < end; ) {
++				const auto limit = std::min(end, pos + 65536);
++				int low = 0, high = 0;
++				for (; pos < limit; ++pos) {
++					int sample = audio_buffer[pos];
++					peak_min = std::min(peak_min, sample);
++					peak_max = std::max(peak_max, sample);
++					low += std::min(0, sample);
++					high += std::max(0, sample);
++				}
++				avg_min_accum += low;
++				avg_max_accum += high;
+ 			}
+@@ -113,10 +122,11 @@ void AudioWaveformRenderer::Render(wxBitmap &bmp, int start, AudioRenderingStyle
+ 		peak_max = std::min((int)(peak_max * amplitude_scale * midpoint) / 0x8000, midpoint);
+-		int avg_min = std::max((int)(avg_min_accum * amplitude_scale * midpoint / pixel_samples) / 0x8000, -midpoint);
+-		int avg_max = std::min((int)(avg_max_accum * amplitude_scale * midpoint / pixel_samples) / 0x8000, midpoint);
+ 
+-		dc.SetPen(pen_peaks);
+ 		dc.DrawLine(x, midpoint - peak_max, x, midpoint - peak_min);
+-		if (render_averages) {
++		if (render_averages && end > begin) {
++			double scale = amplitude_scale * midpoint / (end - begin) / 0x8000;
++			int avg_min = std::max(int(avg_min_accum * scale), -midpoint);
++			int avg_max = std::min(int(avg_max_accum * scale), midpoint);
+ 			dc.SetPen(pen_avgs);
+ 			dc.DrawLine(x, midpoint - avg_max, x, midpoint - avg_min);
++			dc.SetPen(pen_peaks);
+ 		}
+diff --git a/src/audio_renderer_waveform.h b/src/audio_renderer_waveform.h
+index 52c88e9..310f63d 100644
+--- a/src/audio_renderer_waveform.h
++++ b/src/audio_renderer_waveform.h
+@@ -31,3 +31,3 @@
+ 
+-#include <memory>
++#include <cstdint>
+ #include <vector>
+@@ -43,3 +43,3 @@ class AudioWaveformRenderer final : public AudioRendererBitmapProvider {
+ 	/// Pre-allocated buffer for audio fetched from provider
+-	std::unique_ptr<char[]> audio_buffer;
++	std::vector<int16_t> audio_buffer;
+ 
+@@ -48,4 +48,2 @@ class AudioWaveformRenderer final : public AudioRendererBitmapProvider {
+ 
+-	void OnSetProvider() override { audio_buffer.reset(); }
+-	void OnSetMillisecondsPerPixel() override { audio_buffer.reset(); }
+ 
+diff --git a/src/frame_main.cpp b/src/frame_main.cpp
+index df115b2..4fa77ad 100644
+--- a/src/frame_main.cpp
++++ b/src/frame_main.cpp
+@@ -65,2 +65,3 @@
+ 
++#include <algorithm>
+ #include <wx/dnd.h>
+@@ -203,4 +204,4 @@ void FrameMain::InitContents() {
+ 	ToolsSizer->Add(EditBox, 1, wxEXPAND);
+-	TopSizer = new wxBoxSizer(wxHORIZONTAL);
+-	TopSizer->Add(videoBox, 0, wxEXPAND, 0);
++	TopSizer = new wxBoxSizer(wxVERTICAL);
++	TopSizer->Add(videoBox, 0, wxALIGN_CENTER_HORIZONTAL);
+ 	TopSizer->Add(ToolsSizer, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
+@@ -276,7 +277,7 @@ void FrameMain::OnVideoOpen(AsyncVideoProvider *provider) {
+ 	double zoom = context->videoDisplay->GetWindowZoom();
+-	wxSize windowSize = GetSize();
+-	if (vidx*3*zoom > windowSize.GetX()*4 || vidy*4*zoom > windowSize.GetY()*6)
+-		context->videoDisplay->SetWindowZoom(zoom * .25);
+-	else if (vidx*3*zoom > windowSize.GetX()*2 || vidy*4*zoom > windowSize.GetY()*3)
+-		context->videoDisplay->SetWindowZoom(zoom * .5);
++	// Leave room for the waveform, editor and grid below the preview.
++	auto size = GetClientSize();
++	double fit = std::min(size.x * .9 / vidx, size.y * .35 / vidy);
++	if (zoom > fit)
++		context->videoDisplay->SetWindowZoom(fit);
+ 
+diff --git a/src/frame_main.h b/src/frame_main.h
+index e03295a..171b923 100644
+--- a/src/frame_main.h
++++ b/src/frame_main.h
+@@ -76,3 +76,3 @@ class FrameMain : public wxFrame {
+ 	wxSizer *MainSizer;  ///< Arranges things from top to bottom in the window
+-	wxSizer *TopSizer;   ///< Arranges video box and tool box from left to right
++	wxSizer *TopSizer;   ///< Arranges video box and tool box from top to bottom
+ 	wxSizer *ToolsSizer; ///< Arranges audio and editing areas top to bottom
+diff --git a/src/libresrc/default_config.json b/src/libresrc/default_config.json
+index a486903..40a5057 100644
+--- a/src/libresrc/default_config.json
++++ b/src/libresrc/default_config.json
+@@ -24,3 +24,3 @@
+ 		"Auto" : {
+-			"Commit" : false,
++			"Commit" : true,
+ 			"Focus" : false,
+@@ -38,3 +38,3 @@
+ 		],
+-		"Display Height" : 200,
++		"Display Height" : 150,
+ 		"Display" : {
+@@ -80,3 +80,3 @@
+ 		},
+-		"Spectrum" : true,
++		"Spectrum" : false,
+ 		"Start Drag Sensitivity" : 8,
+diff --git a/src/text_selection_controller.cpp b/src/text_selection_controller.cpp
+index deefa65..571a051 100644
+--- a/src/text_selection_controller.cpp
++++ b/src/text_selection_controller.cpp
+@@ -20,2 +20,6 @@
+ 
++void TextSelectionController::FocusEditor() {
++	if (ctrl) ctrl->SetFocus();
++}
++
+ void TextSelectionController::SetControl(wxStyledTextCtrl *ctrl) {
+diff --git a/src/text_selection_controller.h b/src/text_selection_controller.h
+index be6949e..4fa9dc0 100644
+--- a/src/text_selection_controller.h
++++ b/src/text_selection_controller.h
+@@ -41,2 +41,3 @@ public:
+ 
++	void FocusEditor();
+ 	void SetControl(wxStyledTextCtrl *ctrl);
