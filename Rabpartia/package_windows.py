@@ -30,7 +30,7 @@ def build():
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
     for name in ('Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
-                 'README.md', 'requirements.txt'):
+                 'presets.py', 'find_replace.py', 'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
     # Run tests against the copies and isolated interpreter, not the build machine.

@@ -17,8 +17,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollBar, QSlider,
                                QSplitter, QTableView, QTimeEdit, QVBoxLayout, QWidget)
 
+from find_replace import ReplaceDialog, input_box
 from media import FrameReader, envelope
-from subtitles import MAX_MS, TimeIndex, clock, read, snap, split_line, write
+from presets import StyleDialog, draw_captions, script_size
+from subtitles import MAX_MS, TimeIndex, actor_names, clock, read, snap, split_line, write
 from timeline import Timeline
 
 HERE = Path(__file__).resolve().parent
@@ -89,7 +91,9 @@ class Preview(QWidget):
     def __init__(self):
         super().__init__()
         self.image = QImage()
-        self.caption = self.name = ''
+        self.captions = []
+        self.resolution = (384, 288)
+        self.name = ''
         self.setMinimumHeight(100)
 
     def show_image(self, image):
@@ -100,6 +104,7 @@ class Preview(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor('#0d0b0c'))
+        target = self.rect()
         if self.image.isNull():
             p.setPen(QColor('#bdb3b3'))
             p.setFont(QFont('Segoe UI', 12))
@@ -107,22 +112,11 @@ class Preview(QWidget):
                        self.name or 'Перетащите сюда видео, аудио или субтитры')
         else:
             size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            target = self.rect()
             target.setSize(size)
             target.moveCenter(self.rect().center())
             p.drawImage(target, self.image)
-        if self.caption:
-            font = QFont('Segoe UI')
-            font.setPixelSize(max(16, min(38, self.height() // 12)))
-            font.setBold(True)
-            p.setFont(font)
-            area = self.rect().adjusted(22, 5, -22, -14)
-            flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom | Qt.TextFlag.TextWordWrap
-            p.setPen(QColor('#000000'))
-            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
-                p.drawText(area.translated(dx, dy), flags, self.caption)
-            p.setPen(QColor('#ffffff'))
-            p.drawText(area, flags, self.caption)
+        if self.captions:
+            draw_captions(p, target, self.captions, self.resolution)
         p.end()
 
 
@@ -188,6 +182,22 @@ class Change(QUndoCommand):
 
     def undo(self):
         self.ui.apply(self.row, len(self.after), self.before, self.previous, None)
+
+
+class BatchChange(QUndoCommand):
+    """A single undo step for sparse field edits and optional preset updates."""
+    def __init__(self, editor, title, edits, styles):
+        super().__init__(title)
+        self.editor = editor
+        self.after = edits, styles
+        self.before = ({row: editor.lines[row] for row in edits},
+                       editor.model.doc.styles if styles is not None else None)
+
+    def redo(self):
+        self.editor.apply_batch(*self.after)
+
+    def undo(self):
+        self.editor.apply_batch(*self.before)
 
 
 class Editor(QMainWindow):
@@ -266,6 +276,7 @@ class Editor(QMainWindow):
         self.search.setMaximumWidth(235)
         self.search.returnPressed.connect(self.find_next)
         bar.addWidget(self.search)
+        bar.addWidget(self.button('Замена', self.replace_dialog, 'Найти и заменить (Ctrl+H)'))
         bar.addWidget(self.button('Сохранить', self.save, 'Ctrl+S', True))
         layout.addLayout(bar)
 
@@ -334,15 +345,20 @@ class Editor(QMainWindow):
             field.editingFinished.connect(self.change_times)
             fields.addWidget(QLabel(label))
             fields.addWidget(field)
-        self.actor = QLineEdit(placeholderText='Актёр / персонаж')
+        self.actor = input_box()
+        self.actor.lineEdit().setPlaceholderText('Актёр / персонаж')
+        self.actor.setToolTip('Введите имя или выберите актёра из этого документа')
         self.actor.setValidator(QRegularExpressionValidator(QRegularExpression('[^,]*'), self.actor))
-        self.actor.textEdited.connect(lambda s: self.edit_field('name', s))
+        self.actor.lineEdit().textEdited.connect(lambda s: self.edit_field('name', s))
+        self.actor.textActivated.connect(lambda s: self.assign_field('name', s))
         fields.addWidget(self.actor, 1)
         self.style_box = QComboBox()
-        self.style_box.setToolTip('Стиль из загруженного ASS')
+        self.style_box.setToolTip('Применить стиль ко всем выделенным строкам')
+        self.style_box.setMinimumWidth(100)
         self.style_box.setMaximumWidth(175)
-        self.style_box.textActivated.connect(lambda s: self.edit_field('style', s))
+        self.style_box.textActivated.connect(lambda s: self.assign_field('style', s))
         fields.addWidget(self.style_box)
+        fields.addWidget(self.button('Стили…', self.styles_dialog, 'Редактор пресетов ASS (Ctrl+Alt+S)'))
         fields.addWidget(self.button('+  Реплика', self.add_at_cursor, 'Новая реплика здесь (Ctrl+Enter)', True))
         fields.addWidget(self.button('Разделить', self.split, 'Разделить в позиции видео и текстового курсора (Ctrl+B)'))
         fields.addWidget(self.button('Удалить', self.delete, 'Удалить строку (Ctrl+Delete)'))
@@ -356,7 +372,7 @@ class Editor(QMainWindow):
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().hide()
@@ -394,6 +410,8 @@ class Editor(QMainWindow):
         action(edit, 'Отменить', 'Ctrl+Z', self.history.undo)
         action(edit, 'Повторить', 'Ctrl+Y', self.history.redo)
         action(edit, 'Поиск', 'Ctrl+F', self.search.setFocus)
+        action(edit, 'Найти и заменить…', 'Ctrl+H', self.replace_dialog)
+        action(edit, 'Стили ASS…', 'Ctrl+Alt+S', self.styles_dialog)
         action(edit, 'Следующее совпадение', 'F3', self.find_next)
         action(edit, 'Новая реплика', 'Ctrl+Return', self.add_at_cursor)
         action(edit, 'Разделить реплику', 'Ctrl+B', self.split)
@@ -450,9 +468,13 @@ class Editor(QMainWindow):
     def refresh_preview(self):
         pos = self.wave.position
         self.time.setText(clock(pos) + '  /  ' + clock(self.wave.duration or self.model.times.duration))
-        text = self.model.times.caption(pos)
-        if text != self.preview.caption:
-            self.preview.caption = text
+        rows = self.model.times.between(pos, pos + 1)
+        events = sorted((self.lines[i] for i in rows), key=lambda event: event.layer)
+        styles = self.model.doc.styles
+        fallback = styles.get('Default', pysubs2.SSAStyle.DEFAULT_STYLE)
+        captions = [(e.plaintext, styles.get(e.style, fallback)) for e in events if e.is_text]
+        if captions != self.preview.captions:
+            self.preview.captions = captions
             self.preview.update()
         self.wave.update()
 
@@ -579,8 +601,10 @@ class Editor(QMainWindow):
         self.wave.index = self.model.times = TimeIndex(self.lines)
         self.model.endResetModel()
         self.path = path
-        self.style_box.clear()
-        self.style_box.addItems(list(dict.fromkeys([*doc.styles, *(e.style for e in self.lines)])) or ['Default'])
+        self.preview.resolution = script_size(doc)
+        self.preview.update()
+        self.refresh_styles()
+        self.actor_list_dirty = True
         self.history.clear()
         self.updating = False
         self.title()
@@ -603,13 +627,14 @@ class Editor(QMainWindow):
                 self.go_to_line()
         else:
             line = pysubs2.SSAEvent(end=0, text='')
-        for widget in (self.start, self.end, self.actor, self.style_box, self.text):
+        for widget in (self.start, self.end, self.actor, self.text):
             widget.setEnabled(row >= 0)
         self.start.setTime(QTime.fromMSecsSinceStartOfDay(line.start))
         self.end.setTime(QTime.fromMSecsSinceStartOfDay(line.end))
         if preserve != 'name':
-            self.actor.setText(line.name)
-        self.style_box.setCurrentText(line.style)
+            self.refresh_actors(line.name)
+        if row >= 0:
+            self.style_box.setCurrentText(line.style)
         if preserve != 'text':
             self.text.setPlainText(line.text.replace(r'\N', '\n'))
         self.updating = False
@@ -629,6 +654,8 @@ class Editor(QMainWindow):
         self.updating = True
         if structural:
             self.model.beginResetModel()
+        if structural or self.lines[row].name != lines[0].name:
+            self.actor_list_dirty = True
         self.lines[row:row + count] = lines
         if timing:
             self.wave.index = self.model.times = TimeIndex(self.lines)
@@ -640,6 +667,61 @@ class Editor(QMainWindow):
         else:
             self.model.dataChanged.emit(self.model.index(row, 0), self.model.index(row, 6))
         self.choose_row(min(target, len(self.lines) - 1), False, preserve)
+
+    def selected_rows(self):
+        rows = sorted(idx.row() for idx in self.table.selectionModel().selectedRows())
+        return rows or ([self.row] if self.row >= 0 else [])
+
+    def refresh_styles(self):
+        self.style_box.clear()
+        names = [*self.model.doc.styles, *(e.style for e in self.lines)]
+        self.style_box.addItems(list(dict.fromkeys(names)) or ['Default'])
+
+    def refresh_actors(self, name):
+        with QSignalBlocker(self.actor):
+            if self.actor_list_dirty:
+                self.actor.clear()
+                self.actor.addItems(actor_names(self.lines))
+                self.actor_list_dirty = False
+            self.actor.setCurrentIndex(self.actor.findText(name))
+            self.actor.setEditText(name)
+
+    def assign_field(self, key, value):
+        if self.updating:
+            return
+        edits = {i: replace(self.lines[i], **{key: value}) for i in self.selected_rows()
+                 if getattr(self.lines[i], key) != value}
+        self.batch('Назначение стиля' if key == 'style' else 'Назначение актёра', edits)
+
+    def batch(self, title, edits, styles=None):
+        if edits or (styles is not None and styles != self.model.doc.styles):
+            self.history.push(BatchChange(self, title, edits, styles))
+
+    def apply_batch(self, edits, styles):
+        # Do not reset the table or rebuild the time index: timings are unchanged.
+        for row, event in edits.items():
+            if self.lines[row].name != event.name:
+                self.actor_list_dirty = True
+            self.lines[row] = event
+        if styles is not None:
+            self.model.doc.styles = styles
+            self.refresh_styles()
+        if edits:
+            self.model.dataChanged.emit(self.model.index(min(edits), 4), self.model.index(max(edits), 6))
+        self.choose_row(self.row, False)
+
+    def replace_dialog(self):
+        dialog = ReplaceDialog(self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def styles_dialog(self):
+        dialog = StyleDialog(self, self.model.doc, self.style_box.currentText(), self.selected_rows())
+        if dialog.exec():
+            self.batch('Редактирование стиля', dialog.edits, dialog.styles)
+            if self.row < 0:
+                self.style_box.setCurrentText(dialog.name.text().strip())
+        dialog.deleteLater()
 
     def edit_field(self, key, value):
         if self.updating or self.row < 0:

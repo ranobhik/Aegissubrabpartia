@@ -10,7 +10,8 @@ import av
 import numpy as np
 import pysubs2
 from media import FrameReader, envelope
-from subtitles import TimeIndex, read, split_line, write
+from subtitles import (TimeIndex, actor_names, matches, read, replacements,
+                       split_line, style_edit, write)
 
 
 def make_movie(path):
@@ -77,6 +78,45 @@ class Core(unittest.TestCase):
         with self.assertRaises(ValueError):
             split_line(doc[0], 3000, 0)
 
+    def test_replace_fields(self):
+        events = [pysubs2.SSAEvent(name=n, text=r'Анна, {\rАнна}АННА\NАннабелла')
+                  for n in ('Анна', 'Аннабелла', 'Анна', '')]
+        self.assertEqual(actor_names(events), ['Анна', 'Аннабелла'])
+        hits = matches(events, range(4), 'name', 'анна', exact=True)
+        changes = replacements(events, hits, 'name', 'Маша')
+        self.assertEqual(list(changes), [0, 2])
+        self.assertEqual(changes[0].text, events[0].text)
+        self.assertRaises(ValueError, replacements, events, hits, 'name', 'Маша, Оля')
+        hits = matches(events, [1], 'text', 'Анна', exact=True)
+        self.assertEqual(len(hits), 2)
+        edited = replacements(events, hits, 'text', 'Мария')[1]
+        self.assertEqual(edited.text, r'Мария, {\rАнна}Мария\NАннабелла')
+        self.assertEqual(edited.name, 'Аннабелла')
+        self.assertEqual(len(matches(events, [1], 'text', 'Анна', case=True, raw=True)), 3)
+
+    def test_styles(self):
+        doc = pysubs2.SSAFile()
+        doc.events = [pysubs2.SSAEvent(text=r'{\rDefault\i1}Привет'), pysubs2.SSAEvent()]
+        accent = pysubs2.SSAStyle(fontname='Arial', bold=True, fontsize=50, marginv=25,
+                                  primarycolor=pysubs2.Color(250, 23, 45, 65))
+        styles, changed = style_edit(doc, None, 'Акцент', accent, [1])
+        self.assertEqual(list(changed), [1])
+        self.assertNotIn('Акцент', doc.styles)
+        self.assertEqual(doc[1].style, 'Default')
+        doc.styles, doc.events[1] = styles, changed[1]
+        with self.assertRaises(ValueError):
+            style_edit(doc, 'Default', 'Акцент', accent, [])
+        styles, changed = style_edit(doc, 'Default', 'Речь', doc.styles['Default'], [])
+        self.assertEqual(changed[0].style, 'Речь')
+        self.assertEqual(changed[0].text, r'{\rРечь\i1}Привет')
+        doc.styles, doc.events[0] = styles, changed[0]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'styles.ass'
+            write(doc, path)
+            result = read(path)
+            self.assertEqual(result.styles['Акцент'], accent)
+            self.assertEqual([line.style for line in result.events], ['Речь', 'Акцент'])
+
     def test_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'трек.wav'
@@ -132,6 +172,68 @@ class Desktop(unittest.TestCase):
                 ui.player.setSource(QUrl())
                 ui.close()
                 self.app.processEvents()
+
+    def test_actor_styles_and_replace(self):
+        from PySide6.QtCore import QItemSelectionModel
+        from main import Editor, ReplaceDialog, StyleDialog
+        doc = pysubs2.SSAFile()
+        doc.events = [pysubs2.SSAEvent(start=i * 1000, end=i * 1000 + 900, name=n, text='Да да')
+                      for i, n in enumerate(['Анна', 'Аннабелла', 'Анна'])]
+        ui = Editor()
+        ui.set_document(doc, None)
+        ui.show()
+        self.app.processEvents()
+        try:
+            self.assertEqual(ui.actor.count(), 2)
+            ui.actor.textActivated.emit('Аннабелла')
+            self.assertEqual(doc[0].name, 'Аннабелла')
+            ui.history.undo()
+            self.assertEqual(ui.actor.currentText(), 'Анна')
+            ui.actor.lineEdit().textEdited.emit('Оля')
+            ui.choose_row(1)
+            self.assertGreaterEqual(ui.actor.findText('Оля'), 0)
+            ui.history.undo()
+            ui.choose_row(0)
+            flags = QItemSelectionModel.SelectionFlag
+            ui.table.selectionModel().select(ui.model.index(2, 0), flags.Select | flags.Rows)
+            self.assertEqual(ui.selected_rows(), [0, 2])
+            style = StyleDialog(ui, doc, 'Default', ui.selected_rows())
+            style.mode.setCurrentIndex(1)
+            style.name.setText('Речь')
+            style.flags['bold'].setChecked(True)
+            self.assertFalse(style.sample.grab().isNull())
+            style.save()
+            ui.batch('Стили', style.edits, style.styles)
+            self.assertEqual([line.style for line in doc], ['Речь', 'Default', 'Речь'])
+            self.assertTrue(ui.preview.captions[0][1].bold)
+            self.assertFalse(ui.preview.grab().isNull())
+            ui.history.undo()
+            self.assertNotIn('Речь', doc.styles)
+            self.assertEqual(doc[2].style, 'Default')
+            ui.history.redo()
+            ui.style_box.textActivated.emit('Default')
+            self.assertEqual(doc[2].style, 'Default')
+            dlg = ReplaceDialog(ui)
+            dlg.field.setCurrentIndex(1)
+            dlg.query.setEditText('Анна')
+            dlg.new.setEditText('Аня')
+            dlg.replace_all()
+            self.assertEqual([line.name for line in doc], ['Аня', 'Аннабелла', 'Аня'])
+            ui.history.undo()
+            self.assertEqual([line.name for line in doc], ['Анна', 'Аннабелла', 'Анна'])
+            dlg.field.setCurrentIndex(0)
+            dlg.selection.setChecked(True)
+            dlg.query.setEditText('да')
+            dlg.new.setEditText('нет')
+            dlg.next_hit()
+            dlg.replace_one()
+            self.assertEqual(doc[0].text, 'нет да')
+            dlg.replace_all()
+            self.assertEqual([line.text for line in doc], ['нет нет', 'Да да', 'нет нет'])
+        finally:
+            ui.history.setClean()
+            ui.close()
+            self.app.processEvents()
 
     def test_workflow(self):
         from main import Editor
@@ -194,4 +296,13 @@ class Desktop(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main(verbosity=2)
+    class Report(unittest.TextTestResult):
+        def addError(self, test, err):
+            super().addError(test, err)
+            print(f'::error::{test}: {err[1]}')
+
+        def addFailure(self, test, err):
+            super().addFailure(test, err)
+            print(f'::error::{test}: {err[1]}')
+
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2, resultclass=Report))
