@@ -1,6 +1,7 @@
 """Subtitle file I/O and timeline queries, independent of the GUI."""
 from bisect import bisect_left, bisect_right
 from dataclasses import replace
+from itertools import groupby
 import os
 from pathlib import Path
 import re
@@ -114,3 +115,84 @@ class TimeIndex:
     def caption(self, ms):
         rows = sorted(self.between(ms, ms + 1), key=lambda i: self.lines[i].layer)
         return '\n'.join(self.lines[i].plaintext for i in rows if self.lines[i].is_text)
+
+
+def actor_names(lines):
+    return sorted({line.name for line in lines if line.name.strip()}, key=str.casefold)
+
+
+def style_edit(doc, original, name, preset, apply_rows):
+    """Plan a style update without mutating any objects held by undo history."""
+    name = name.strip()
+    if not name or any(c in name for c in ',\r\n{}\\'):
+        raise ValueError('Укажите название без запятых, скобок { } и обратной косой черты.')
+    if not preset.fontname.strip() or any(c in preset.fontname for c in ',\r\n'):
+        raise ValueError('Укажите шрифт без запятых и переносов строки.')
+    occupied = set(doc.styles) | {e.style for e in doc.events}
+    if any(key != original and key.casefold() == name.casefold() for key in occupied):
+        raise ValueError('Такой стиль уже существует. Выберите другое название.')
+    styles = dict(doc.styles)
+    rename = original is not None and original != name
+    if rename:
+        styles.pop(original, None)
+        reset = re.compile(r'\\r' + re.escape(original) + r'(?=\\|})')
+    styles[name] = preset
+    changes = {}
+    selected = set(apply_rows)
+    for row, line in enumerate(doc.events):
+        style = name if row in selected or (rename and line.style == original) else line.style
+        text = line.text
+        if rename and r'\r' in text:
+            # Only rewrite explicit style resets inside ASS override blocks.
+            text = re.sub(r'\{[^}]*\}', lambda block: reset.sub(lambda _: r'\r' + name, block[0]), text)
+        if style != line.style or text != line.text:
+            changes[row] = replace(line, style=style, text=text)
+    return styles, changes
+
+
+# Treat ASS commands and forced line breaks as protected spans in plain text mode.
+_ASS_CODE = re.compile(r'\{[^}]*\}|\\[Nnh]')
+
+
+def matches(lines, rows, field, query, case=False, exact=False, raw=False):
+    """Literal matches as (row, start, end), using offsets in the original ASS field."""
+    if not query:
+        return []
+    pattern = re.escape(query)
+    if exact:
+        pattern = (r'\A' + pattern + r'\Z' if field == 'name'
+                   else r'(?<!\w)' + pattern + r'(?!\w)')
+    pattern = re.compile(pattern, 0 if case else re.IGNORECASE)
+    found = []
+    for row in rows:
+        line = lines[row]
+        value = getattr(line, field)
+        start = 0
+        if field == 'text' and not raw:
+            if line.is_drawing:
+                continue
+            for code in _ASS_CODE.finditer(value):
+                for m in pattern.finditer(value[start:code.start()]):
+                    found.append((row, start + m.start(), start + m.end()))
+                start = code.end()
+        for m in pattern.finditer(value[start:]):
+            found.append((row, start + m.start(), start + m.end()))
+    return found
+
+
+def replacements(lines, hits, field, replacement):
+    """Build a sparse edit for ordered, non-overlapping hits; never re-scan new text."""
+    if field == 'name' and any(c in replacement for c in ',\r\n'):
+        raise ValueError('В имени актёра нельзя использовать запятую или перенос строки.')
+    changes = {}
+    for row, group in groupby(hits, key=lambda hit: hit[0]):
+        old = getattr(lines[row], field)
+        parts = []
+        pos = 0
+        for _, start, end in group:
+            parts.extend((old[pos:start], replacement))
+            pos = end
+        value = ''.join(parts) + old[pos:]
+        if old != value:
+            changes[row] = replace(lines[row], **{field: value})
+    return changes
