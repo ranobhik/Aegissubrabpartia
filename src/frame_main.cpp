@@ -63,6 +63,7 @@
 #include <libaegisub/log.h>
 #include <libaegisub/make_unique.h>
 
+#include <algorithm>
 #include <wx/dnd.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
@@ -201,8 +202,8 @@ void FrameMain::InitContents() {
 	ToolsSizer = new wxBoxSizer(wxVERTICAL);
 	ToolsSizer->Add(audioBox, 0, wxEXPAND);
 	ToolsSizer->Add(EditBox, 1, wxEXPAND);
-	TopSizer = new wxBoxSizer(wxHORIZONTAL);
-	TopSizer->Add(videoBox, 0, wxEXPAND, 0);
+	TopSizer = new wxBoxSizer(wxVERTICAL);
+	TopSizer->Add(videoBox, 0, wxALIGN_CENTER_HORIZONTAL);
 	TopSizer->Add(ToolsSizer, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5);
 	MainSizer = new wxBoxSizer(wxVERTICAL);
 	MainSizer->Add(new wxStaticLine(Panel),0,wxEXPAND | wxALL,0);
@@ -274,11 +275,11 @@ void FrameMain::OnVideoOpen(AsyncVideoProvider *provider) {
 
 	// Set zoom level based on video resolution and window size
 	double zoom = context->videoDisplay->GetZoom();
-	wxSize windowSize = GetSize();
-	if (vidx*3*zoom > windowSize.GetX()*4 || vidy*4*zoom > windowSize.GetY()*6)
-		context->videoDisplay->SetZoom(zoom * .25);
-	else if (vidx*3*zoom > windowSize.GetX()*2 || vidy*4*zoom > windowSize.GetY()*3)
-		context->videoDisplay->SetZoom(zoom * .5);
+	// Leave room for the waveform, editor and grid below the preview.
+	auto size = GetClientSize();
+	double fit = std::min(size.x * .9 / vidx, size.y * .35 / vidy);
+	if (zoom > fit)
+		context->videoDisplay->SetZoom(fit);
 
 	SetDisplayMode(1,-1);
 

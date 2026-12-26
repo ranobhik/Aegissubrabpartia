@@ -22,7 +22,7 @@
 
 	"Audio" : {
 		"Auto" : {
-			"Commit" : false,
+			"Commit" : true,
 			"Focus" : false,
 			"Scroll" : true
 		},
@@ -36,7 +36,7 @@
 			{ "string" : "Green" },
 			{ "string" : "Icy Blue" }
 		],
-		"Display Height" : 200,
+		"Display Height" : 150,
 		"Display" : {
 			"Draw" : {
 				"Cursor Time" : true,
@@ -78,7 +78,7 @@
 			"Distance" : 8,
 			"Enable" : true
 		},
-		"Spectrum" : true,
+		"Spectrum" : false,
 		"Start Drag Sensitivity" : 8,
 		"Track Cursor" : {
 			"Font Face" : ""

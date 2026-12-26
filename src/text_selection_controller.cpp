@@ -18,6 +18,10 @@
 
 #include <wx/stc/stc.h>
 
+void TextSelectionController::FocusEditor() {
+	if (ctrl) ctrl->SetFocus();
+}
+
 void TextSelectionController::SetControl(wxStyledTextCtrl *ctrl) {
 	this->ctrl = ctrl;
 	if (ctrl)
