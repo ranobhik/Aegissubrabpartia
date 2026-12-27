@@ -196,3 +196,18 @@ def replacements(lines, hits, field, replacement):
         if old != value:
             changes[row] = replace(lines[row], **{field: value})
     return changes
+
+
+def sort_order(lines, rows, field, reverse=False):
+    """Stable permutation of the given slots. Unassigned actors always go last."""
+    order = list(range(len(lines)))
+    slots = sorted(rows)
+    if field == 'name':
+        names = {i: lines[i].name.strip().casefold().replace('ё', 'е\u0308') for i in slots}
+        ranked = sorted(slots, key=names.get, reverse=reverse)
+        ranked.sort(key=lambda i: not names[i])
+    else:
+        ranked = sorted(slots, key=lambda i: getattr(lines[i], field), reverse=reverse)
+    for slot, original in zip(slots, ranked):
+        order[slot] = original
+    return order

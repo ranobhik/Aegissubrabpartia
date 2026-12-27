@@ -32,6 +32,16 @@ def make_movie(path):
 
 
 class Core(unittest.TestCase):
+    def test_stable_sort(self):
+        from subtitles import sort_order
+        lines = [pysubs2.SSAEvent(name=n, start=i*100, end=1000-i*100)
+                 for i,n in enumerate(['Яна', 'анна', '', 'Анна', 'Борис'])]
+        rows = range(len(lines))
+        self.assertEqual(sort_order(lines, rows, 'name'), [1,3,4,0,2])
+        self.assertEqual(sort_order(lines, rows, 'name', True), [0,4,1,3,2])
+        self.assertEqual(sort_order(lines, [0,2,4], 'end'), [4,1,2,3,0])
+        self.assertEqual(sort_order(lines, rows, 'start', True), [4,3,2,1,0])
+
     def test_pipeline(self):
         import pipeline as m
         from sounds import detect
@@ -202,6 +212,36 @@ class Desktop(unittest.TestCase):
         cls.app.setStyleSheet((HERE / 'theme.qss').read_text(encoding='utf8'))
         if (Path.cwd() / 'runtime').is_dir():
             assert HERE == Path.cwd(), 'Test the packaged editor, not the source checkout'
+
+    def test_sorting(self):
+        from main import Editor
+        from PySide6.QtCore import QItemSelectionModel
+        ui = Editor()
+        try:
+            doc = pysubs2.SSAFile()
+            doc.events = [pysubs2.SSAEvent(start=t, end=t+100, name=n, text=n)
+                          for t,n in [(500,'Аня'), (100,'Вика'), (300,'Борис')]]
+            ui.set_document(doc, None)
+            header = ui.table.horizontalHeader()
+            header.sectionClicked.emit(1)
+            self.assertEqual([e.start for e in doc], [100,300,500])
+            self.assertEqual(ui.row, 2)
+            self.assertEqual(ui.wave.index.between(520,530), [2])
+            header.sectionClicked.emit(1)
+            self.assertEqual([e.start for e in doc], [500,300,100])
+            ui.history.undo()
+            flags = QItemSelectionModel.SelectionFlag
+            ui.table.selectionModel().select(ui.model.index(0,0), flags.Select | flags.Rows)
+            ui.sort_lines(4, selected=True)
+            self.assertEqual([e.name for e in doc], ['Аня','Борис','Вика'])
+            self.assertEqual(ui.selected_rows(), [0,2])
+            ui.history.undo()
+            ui.history.undo()
+            self.assertTrue(ui.history.isClean())
+            self.assertEqual([e.start for e in doc], [500,100,300])
+        finally:
+            ui.history.setClean()
+            ui.close()
 
     def test_project_tabs(self):
         from main import Editor
