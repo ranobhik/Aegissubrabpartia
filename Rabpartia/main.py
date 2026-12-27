@@ -7,7 +7,7 @@ import time
 
 import av
 import pysubs2
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QRegularExpression, QSignalBlocker,
+from PySide6.QtCore import (QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRegularExpression, QSignalBlocker,
                             QThread, QTime, QTimer, Qt, QUrl, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter,
                            QRegularExpressionValidator, QUndoCommand, QUndoStack)
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
 from find_replace import ReplaceDialog, input_box
 from media import FrameReader, envelope
 from presets import StyleDialog, draw_captions, script_size
-from subtitles import MAX_MS, TimeIndex, actor_names, clock, read, snap, split_line, write
+from subtitles import sort_order, MAX_MS, TimeIndex, actor_names, clock, read, snap, split_line, write
 from timeline import Timeline
 from studio import Studio
 
@@ -121,6 +121,9 @@ class Preview(QWidget):
         p.end()
 
 
+SORT_COLUMNS = {1: ('start', 'По началу'), 2: ('end', 'По концу'), 4: ('name', 'По актёру')}
+
+
 class Lines(QAbstractTableModel):
     titles = ('№', 'Начало', 'Конец', 'Сек.', 'Актёр', 'Стиль', 'Текст реплики')
 
@@ -138,6 +141,8 @@ class Lines(QAbstractTableModel):
     def headerData(self, section, orientation, role):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             return self.titles[section]
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.ToolTipRole and section in SORT_COLUMNS:
+            return 'Сортировать все строки. Повторный щелчок — в обратном порядке.'
 
     def data(self, idx, role):
         if not idx.isValid():
@@ -154,6 +159,26 @@ class Lines(QAbstractTableModel):
                 return QColor('#8591a5')
         if role == Qt.ItemDataRole.ToolTipRole and i in self.times.overlaps:
             return 'Пересечение с другой репликой'
+
+
+class Reorder(QUndoCommand):
+    def __init__(self, ui, order, indicator):
+        super().__init__('Сортировка реплик')
+        self.ui = ui
+        self.before = list(ui.lines)
+        self.after = [ui.lines[i] for i in order]
+        self.previous = ui.row
+        self.selected = set(ui.selected_rows())
+        self.target = order.index(ui.row) if ui.row >= 0 else -1
+        self.moved = [i for i, old in enumerate(order) if old in self.selected]
+        self.indicator = indicator
+        self.old_indicator = ui.sort_indicator
+
+    def redo(self):
+        self.ui.reorder(self.after, self.target, self.moved, self.indicator)
+
+    def undo(self):
+        self.ui.reorder(self.before, self.previous, sorted(self.selected), self.old_indicator)
 
 
 class Change(QUndoCommand):
@@ -374,6 +399,9 @@ class Editor(QMainWindow):
         entry.addWidget(self.text)
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.sort_indicator = None
+        self.table.horizontalHeader().setSectionsClickable(True)
+        self.table.horizontalHeader().sectionClicked.connect(self.sort_column)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
@@ -415,6 +443,10 @@ class Editor(QMainWindow):
         action(edit, 'Поиск', 'Ctrl+F', self.search.setFocus)
         action(edit, 'Найти и заменить…', 'Ctrl+H', self.replace_dialog)
         action(edit, 'Стили ASS…', 'Ctrl+Alt+S', self.styles_dialog)
+        for selected, label in ((False, 'Сортировать все строки'), (True, 'Сортировать выделенные строки')):
+            menu = edit.addMenu(label)
+            for column, (_, title) in SORT_COLUMNS.items():
+                action(menu, title, '', lambda c=column, part=selected: self.sort_lines(c, part))
         action(edit, 'Следующее совпадение', 'F3', self.find_next)
         action(edit, 'Новая реплика', 'Ctrl+Return', self.add_at_cursor)
         action(edit, 'Разделить реплику', 'Ctrl+B', self.split)
@@ -611,6 +643,7 @@ class Editor(QMainWindow):
         self.hint(error)
 
     def set_document(self, doc, path):
+        self.mark_sort(None)
         self.updating = True
         self.wave.cancel()
         self.model.beginResetModel()
@@ -666,6 +699,7 @@ class Editor(QMainWindow):
             self.wave.reveal(ms)
 
     def apply(self, row, count, lines, target, preserve):
+        self.mark_sort(None)
         structural = count != len(lines)
         timing = structural or self.lines[row].start != lines[0].start or self.lines[row].end != lines[0].end
         self.updating = True
@@ -684,6 +718,46 @@ class Editor(QMainWindow):
         else:
             self.model.dataChanged.emit(self.model.index(row, 0), self.model.index(row, 6))
         self.choose_row(min(target, len(self.lines) - 1), False, preserve)
+
+    def mark_sort(self, indicator):
+        self.sort_indicator = indicator
+        header = self.table.horizontalHeader()
+        if indicator:
+            column, reverse = indicator
+            header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if reverse else Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(indicator is not None)
+
+    def sort_column(self, column):
+        if column in SORT_COLUMNS:
+            self.sort_lines(column, reverse=self.sort_indicator == (column, False))
+
+    def sort_lines(self, column, selected=False, reverse=False):
+        rows = self.selected_rows() if selected else list(range(len(self.lines)))
+        if len(rows) < 2:
+            self.alert('Для сортировки нужны хотя бы две строки.')
+            return
+        order = sort_order(self.lines, rows, SORT_COLUMNS[column][0], reverse)
+        indicator = None if selected else (column, reverse)
+        if any(i != old for i, old in enumerate(order)):
+            self.history.push(Reorder(self, order, indicator))
+        else:
+            self.mark_sort(indicator)
+
+    def reorder(self, events, current, selected, indicator):
+        # A permutation can change every timestamp without changing the row count.
+        self.updating = True
+        self.model.beginResetModel()
+        self.lines[:] = events
+        self.model.times = self.wave.index = TimeIndex(self.lines)
+        self.model.endResetModel()
+        self.actor_list_dirty = True
+        self.choose_row(current, False)
+        selection = QItemSelection()
+        for i in selected:
+            selection.select(self.model.index(i, 0), self.model.index(i, 6))
+        self.table.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.mark_sort(indicator)
+        self.wave.scroll(self.wave.offset)
 
     def selected_rows(self):
         rows = sorted(idx.row() for idx in self.table.selectionModel().selectedRows())
@@ -715,6 +789,7 @@ class Editor(QMainWindow):
             self.history.push(BatchChange(self, title, edits, styles))
 
     def apply_batch(self, edits, styles):
+        self.mark_sort(None)
         # Do not reset the table or rebuild the time index: timings are unchanged.
         for row, event in edits.items():
             if self.lines[row].name != event.name:

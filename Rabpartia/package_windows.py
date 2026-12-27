@@ -78,19 +78,11 @@ def build():
     archive = shutil.make_archive(str(DEST.parent / 'Rabpartia-Windows-x64'), 'zip',
                                   root_dir=DEST.parent, base_dir=DEST.name)
     print(archive)
-    # The old runtime already has PySide, shiboken, av, numpy and pysubs2.
-    # Ship the new dependencies in this upgrade, without duplicate Qt files.
+    # Runtime and engines unchanged since rabpartia-4-1.
     with zipfile.ZipFile(DEST.parent / 'Rabpartia-Update.zip', 'w', zipfile.ZIP_DEFLATED) as update:
-        packages = runtime / 'Lib/site-packages'
-        for item in DEST.rglob('*'):
-            if not item.is_file() or '__pycache__' in item.parts:
-                continue
-            if runtime in item.parents:
-                if packages not in item.parents:
-                    continue
-                if item.relative_to(packages).parts[0].lower().startswith(('numpy','av','pysubs2','pyside6','shiboken')):
-                    continue
-            update.write(item, item.relative_to(DEST.parent))
+        for item in sorted(DEST.iterdir()):
+            if item.is_file():
+                update.write(item, item.relative_to(DEST.parent))
 
 
 if __name__ == '__main__':
