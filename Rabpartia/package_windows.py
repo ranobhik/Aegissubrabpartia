@@ -3,13 +3,51 @@
 No compiler, installer or global site-packages are needed on the target machine.
 """
 from pathlib import Path
+import hashlib
 import shutil
+import tempfile
+import time
+import urllib.request
 import subprocess
 import sys
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 DEST = HERE.parent / 'out' / 'Rabpartia'
+
+
+def download(url, sha, path):
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': 'Rabpartia-Builder',
+                                             'Accept': 'application/vnd.github.raw+json'})
+            with urllib.request.urlopen(request, timeout=90) as response, path.open('wb') as f:
+                shutil.copyfileobj(response, f)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                raise ValueError('Digest mismatch')
+            return
+        except Exception as error:
+            if attempt == 2:
+                print(f'::error::{url}: {error}')
+                raise
+            time.sleep(3)
+
+
+def engines():
+    tools = DEST / 'engines'
+    tools.mkdir()
+    download('https://api.github.com/repos/stasberkov/YamnetRealtime/git/blobs/de066fa8cce3dbdcec6981e076dfe6223c35b3da',
+             '04e27fca08e7a3aea2630d1a63a51e6b437c803e0ff6e26399f80870ac251dda', tools / 'yamnet.onnx')
+    with tempfile.TemporaryDirectory() as folder:
+        archive = Path(folder) / 'tools.zip'
+        download('https://github.com/HandBrake/HandBrake/releases/download/1.12.0/HandBrakeCLI-1.12.0-win-x86_64.zip',
+                 '1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7', archive)
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(tools / 'hb')
+        download('https://mkvtoolnix.download/windows/releases/99.0/mkvtoolnix-64-bit-99.0.zip',
+                 '9929554403e1ed920baa708a0f77967816f5f1c02de0b44ae320d6f8c367e876', archive)
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(tools)
 
 
 def build():
@@ -29,21 +67,30 @@ def build():
     (runtime / 'python312._pth').write_text('.\nDLLs\nLib\nLib/site-packages\n..\nimport site\n', encoding='ascii')
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
-    for name in ('Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
+    engines()
+    for name in ('anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
                  'presets.py', 'find_replace.py', 'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
     # Run tests against the copies and isolated interpreter, not the build machine.
     subprocess.run([str(runtime / 'python.exe'), '-B', str(HERE / 'test_editor.py')],
-                   cwd=DEST, check=True, timeout=120)
+                   cwd=DEST, check=True, timeout=240)
     archive = shutil.make_archive(str(DEST.parent / 'Rabpartia-Windows-x64'), 'zip',
                                   root_dir=DEST.parent, base_dir=DEST.name)
     print(archive)
-    # The existing 1-1 runtime is compatible while the dependency pins match.
+    # The old runtime already has PySide, shiboken, av, numpy and pysubs2.
+    # Ship the new dependencies in this upgrade, without duplicate Qt files.
     with zipfile.ZipFile(DEST.parent / 'Rabpartia-Update.zip', 'w', zipfile.ZIP_DEFLATED) as update:
-        for item in sorted(DEST.iterdir()):
-            if item.is_file():
-                update.write(item, f'Rabpartia/{item.name}')
+        packages = runtime / 'Lib/site-packages'
+        for item in DEST.rglob('*'):
+            if not item.is_file() or '__pycache__' in item.parts:
+                continue
+            if runtime in item.parents:
+                if packages not in item.parents:
+                    continue
+                if item.relative_to(packages).parts[0].lower().startswith(('numpy','av','pysubs2','pyside6','shiboken')):
+                    continue
+            update.write(item, item.relative_to(DEST.parent))
 
 
 if __name__ == '__main__':

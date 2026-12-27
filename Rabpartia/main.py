@@ -22,6 +22,7 @@ from media import FrameReader, envelope
 from presets import StyleDialog, draw_captions, script_size
 from subtitles import MAX_MS, TimeIndex, actor_names, clock, read, snap, split_line, write
 from timeline import Timeline
+from studio import Studio
 
 HERE = Path(__file__).resolve().parent
 MEDIA = 'Видео и звук (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.wav *.mp3 *.m4a *.flac *.ogg *.aac);;Все файлы (*)'
@@ -254,7 +255,8 @@ class Editor(QMainWindow):
 
     def make_ui(self):
         base = QWidget()
-        self.setCentralWidget(base)
+        self.studio = Studio(self, base)
+        self.setCentralWidget(self.studio)
         layout = QVBoxLayout(base)
         layout.setContentsMargins(12, 8, 12, 6)
         layout.setSpacing(6)
@@ -269,6 +271,7 @@ class Editor(QMainWindow):
         bar.addSpacing(12)
         bar.addWidget(self.button('Видео / аудио', self.choose_media, 'Ctrl+M'))
         bar.addWidget(self.button('Субтитры', self.choose_subs, 'Ctrl+O'))
+        bar.addWidget(self.button('Анализ звуков', self.studio.sounds, 'Локальный анализ YAMNet'))
         self.file_label = QLabel()
         self.file_label.setObjectName('muted')
         bar.addWidget(self.file_label, 1)
@@ -539,9 +542,23 @@ class Editor(QMainWindow):
         self.stop_at = self.lines[self.row].end
         self.player.play()
 
+    def add_sounds(self, events):
+        if not events:
+            return
+        self.history.beginMacro('Добавить звуки')
+        if events[0].style == 'Sounds' and 'Sounds' not in self.model.doc.styles:
+            base = self.model.doc.styles.get('Default', pysubs2.SSAStyle())
+            style = replace(base, alignment=pysubs2.Alignment.TOP_CENTER)
+            self.batch('Стиль звуков', {}, {**self.model.doc.styles, 'Sounds': style})
+        merged = sorted([*self.lines, *events], key=lambda e: e.start)
+        self.history.push(Change(self, 0, len(self.lines), merged, 'Звуки'))
+        self.history.endMacro()
+        self.alert(f'Добавлено звуков: {len(events)}')
+
     def choose_media(self):
         name, _ = QFileDialog.getOpenFileName(self, 'Видео или аудио', '', MEDIA)
         if name:
+            self.studio.tabs.setCurrentIndex(1)
             self.open_media(Path(name))
 
     def stop_jobs(self):
@@ -825,6 +842,7 @@ class Editor(QMainWindow):
             QMessageBox.warning(self, 'Не удалось открыть субтитры', str(exc))
             return
         self.set_document(doc, path)
+        self.studio.tabs.setCurrentIndex(1)
         if path.suffix.lower() == '.srt':
             self.alert('Импорт SRT. Ctrl+S — сохранить в ASS, Ctrl+E — экспортировать SRT.')
 
@@ -882,13 +900,31 @@ class Editor(QMainWindow):
         event.acceptProposedAction()
 
     def open_path(self, path):
-        if path.is_file():
-            if path.suffix.lower() in ('.srt', '.ass'):
-                self.open_subs(path)
-            else:
-                self.open_media(path)
+        if not path.is_file():
+            return
+        ext = path.suffix.lower()
+        tab = self.studio.tabs.currentIndex()
+        if ext == '.rabpartia':
+            self.studio.open_project(path)
+        elif tab == 2 and ext in ('.wav','.aac','.mp3','.flac','.m4a'):
+            self.studio.audio.setText(str(path.resolve()))
+        elif tab == 2 and ext in ('.ass','.srt'):
+            self.studio.sub.setText(str(path.resolve()))
+            self.studio.current.setChecked(False)
+        elif tab == 2 and ext in ('.mp4','.mkv'):
+            self.studio.video.setText(str(path.resolve()))
+        elif ext in ('.ass', '.srt'):
+            self.open_subs(path)
+        elif ext == '.mks' or (tab == 0 and ext in ('.mkv','.mp4')):
+            self.studio.set_raw(path)
+        else:
+            self.studio.edit_video(path)
 
     def closeEvent(self, event):
+        if self.studio.job:
+            event.ignore()
+            self.alert('Дождитесь окончания задачи или отмените её перед закрытием.')
+            return
         if not self.confirm_loss():
             event.ignore()
             return

@@ -40,3 +40,13 @@ QPushButton#rangeAction {
 QPushButton#rangeAction:hover { background-color: rgba(208, 45, 34, 232); }
 QPushButton#rangeAction:pressed { background-color: #9c221e; }
 QSlider::sub-page:horizontal { background: #c9332a; border-radius: 2px; }
+QTabWidget::pane { border: 1px solid #393334; }
+QTabBar::tab { background: #262224; padding: 10px 20px; color: #c6bdbd; border-bottom: 3px solid #393334; font-weight: bold; }
+QTabBar::tab:selected { color: #fff; background: #432325; border-bottom: 3px solid #ff5547; }
+QTabBar::tab:hover { background: #563032; }
+QGroupBox { border: 1px solid #493c3d; border-radius: 7px; margin-top: 12px; padding: 15px 12px 10px; }
+QGroupBox::title { color: #ff897c; padding: 0 7px; subcontrol-origin: margin; left: 12px; font-weight: bold; }
+QListWidget, QSpinBox { background: #141213; border: 1px solid #453c3d; padding: 5px; selection-background-color: #752e30; }
+QListWidget::item { padding: 5px; }
+QProgressBar { text-align: center; border: 1px solid #493c3d; }
+QProgressBar::chunk { background: #b62c28; }

@@ -32,6 +32,65 @@ def make_movie(path):
 
 
 class Core(unittest.TestCase):
+    def test_pipeline(self):
+        import pipeline as m
+        from sounds import detect
+        self.assertEqual(m.presets(m.ANIME)[1][0]['PresetName'], 'Аниме 1080')
+        self.assertEqual(m.bitrate(100, 1000, 160), 624)
+        with self.assertRaises(ValueError):
+            m.bitrate(1, 3600, 160)
+        scores = np.zeros((6, 521))
+        scores[1,13] = .9
+        scores[2,15] = .6
+        scores[5,0] = .95
+        scores[5,13] = .4
+        rms = np.zeros(144)
+        rms[42:65] = 1
+        analysis = (scores,rms,2880)
+        hits = detect(analysis, ['смех','хихиканье'], .3, 500, [], 50)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][2], 'смех')
+        self.assertFalse(detect(analysis, ['смех'], .3, 500, [(0,1900)], 50))
+
+    @unittest.skipUnless((Path.cwd() / 'engines').exists(), 'Windows release')
+    def test_engines(self):
+        import pipeline as m
+        from sounds import analyse
+        tick = lambda n: None
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'Тест с пробелами'
+            root.mkdir()
+            src, wav, ass = root/'Серия.mkv', root/'Озвучка.wav', root/'текст.ass'
+            make_movie(src)
+            with wave.open(str(wav),'wb') as f:
+                f.setparams((1,2,16000,0,'NONE','NONE'))
+                f.writeframes(bytes(32000*3))
+            doc = pysubs2.SSAFile()
+            doc.info.update(PlayResX='160', PlayResY='90')
+            doc.styles['Default'].fontsize = 24
+            doc.events.append(pysubs2.SSAEvent(start=100,end=2700,text='TEST'))
+            write(doc, ass)
+            raw = root/'Оригинал.mkv'
+            m.run('mkvmerge', ['-o',raw,src,wav,'--language','0:rus',ass],tick)
+            info = m.identify(raw,tick)
+            extracted = m.extract(raw,root,m.track_files(info),tick)
+            self.assertEqual(read(extracted[0])[0].text,'TEST')
+            scores,_,_ = analyse(raw,0,tick)
+            self.assertEqual(scores.shape[1],521)
+            profile = dict(preset=m.ANIME,index=0)
+            mp4 = m.render(raw, root/'Работа.mp4',profile,tick)
+            for i,path in enumerate((raw, mp4)):
+                result = m.render(path,root/f'финал{i}.mkv',dict(mux=True,lang='rus',name='Дубляж',
+                                  audio=wav,delay=0,fonts=True,subs=False,chapters=True),tick)
+                with av.open(str(result)) as movie:
+                    self.assertEqual(movie.streams.audio[0].name,'pcm_s16le')
+                    self.assertEqual(len(movie.streams.subtitles),0)
+                burned = m.render(path, root/f'burn{i}.mp4',dict(profile,libass=bool(i)),tick,ass.read_bytes())
+                with av.open(str(burned)) as movie:
+                    self.assertEqual(len(movie.streams.subtitles),0)
+                    self.assertTrue(any((frame.to_ndarray(format='rgb24').min(axis=2)>150).any()
+                                        for frame in movie.decode(video=0)), f'No burned text: engine {i}')
+
     def test_mkv_frames(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'Тест [1080].mkv'
@@ -143,6 +202,38 @@ class Desktop(unittest.TestCase):
         cls.app.setStyleSheet((HERE / 'theme.qss').read_text(encoding='utf8'))
         if (Path.cwd() / 'runtime').is_dir():
             assert HERE == Path.cwd(), 'Test the packaged editor, not the source checkout'
+
+    def test_project_tabs(self):
+        from main import Editor
+        from studio import Review
+        from unittest.mock import patch
+        ui = Editor()
+        s = ui.studio
+        try:
+            self.assertEqual(s.tabs.count(),3)
+            self.assertEqual(s.profile.settings()['index'],0)
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'test.rabpartia'
+                ui.set_document(pysubs2.SSAFile(),None)
+                ui.add_sounds([pysubs2.SSAEvent(start=120,end=900,text='*звук*',style='Sounds')])
+                self.assertIn('Sounds',ui.model.doc.styles)
+                ui.history.undo()
+                self.assertNotIn('Sounds',ui.model.doc.styles)
+                self.assertFalse(ui.lines)
+                ui.history.redo()
+                ui.path = path.with_suffix('.ass')
+                ui.save()
+                s.delay.setValue(123)
+                with patch('studio.QFileDialog.getSaveFileName', return_value=(str(path),'')):
+                    s.save_project()
+                ui.new()
+                s.delay.setValue(0)
+                s.open_project(path)
+                self.assertEqual(s.delay.value(),123)
+                self.assertEqual(ui.lines[0].text,'*звук*')
+        finally:
+            ui.history.setClean()
+            ui.close()
 
     def test_paused_video(self):
         from main import Editor
@@ -296,7 +387,19 @@ class Desktop(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    if os.getenv('GITHUB_ACTIONS'):
+        from PySide6.QtWidgets import QMessageBox
+        def unexpected(parent, title, text, *args):
+            print(f'::error::{title}: {text}',flush=True)
+            raise AssertionError(text)
+        QMessageBox.warning = unexpected
+        QMessageBox.question = unexpected
+
     class Report(unittest.TextTestResult):
+        def startTest(self,test):
+            super().startTest(test)
+            if os.getenv("GITHUB_ACTIONS"):
+                print(f"::notice::{test}",flush=True)
         def addError(self, test, err):
             super().addError(test, err)
             print(f'::error::{test}: {err[1]}')
