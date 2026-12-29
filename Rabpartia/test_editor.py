@@ -585,16 +585,23 @@ if __name__ == '__main__':
         QMessageBox.question = unexpected
 
     class Report(unittest.TextTestResult):
-        def startTest(self,test):
-            super().startTest(test)
-            if os.getenv("GITHUB_ACTIONS"):
-                print(f"::notice::{test}",flush=True)
+        def report(self, test, err):
+            import traceback
+            location = traceback.extract_tb(err[2])[-1]
+            message = f'{test} ({Path(location.filename).name}:{location.lineno}): {err[1]}'
+            print('::error::' + message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'), flush=True)
+
+        def addSubTest(self, test, subtest, err):
+            super().addSubTest(test, subtest, err)
+            if err:
+                self.report(subtest, err)
+
         def addError(self, test, err):
             super().addError(test, err)
-            print(f'::error::{test}: {err[1]}')
+            self.report(test, err)
 
         def addFailure(self, test, err):
             super().addFailure(test, err)
-            print(f'::error::{test}: {err[1]}')
+            self.report(test, err)
 
     unittest.main(testRunner=unittest.TextTestRunner(verbosity=2, resultclass=Report))
