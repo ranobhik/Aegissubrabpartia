@@ -437,6 +437,9 @@ class Editor(QMainWindow):
         action(files, 'Сохранить', 'Ctrl+S', self.save)
         action(files, 'Сохранить как ASS…', 'Ctrl+Shift+S', lambda: self.save(True))
         action(files, 'Экспортировать SRT…', 'Ctrl+E', self.export_srt)
+        if sys.platform == 'win32':
+            files.addSeparator()
+            action(files, 'Открывать .ass в Rabpartia…', '', self.association)
         edit = self.menuBar().addMenu('Правка')
         action(edit, 'Отменить', 'Ctrl+Z', self.history.undo)
         action(edit, 'Повторить', 'Ctrl+Y', self.history.redo)
@@ -455,6 +458,30 @@ class Editor(QMainWindow):
         action(playback, 'Пуск / пауза', 'F4', self.play)
         action(playback, 'Прослушать реплику', 'F5', self.play_line)
         action(playback, 'К началу реплики', 'F6', self.go_to_line)
+
+    def association(self):
+        import os
+        from association import configure
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('Rabpartia · файлы ASS')
+        dialog.setText('Добавить Rabpartia в список приложений для .ass?')
+        dialog.setInformativeText('В параметрах Windows найдите .ass и выберите Rabpartia. '
+                                  'Если перенесёте папку программы, повторите регистрацию.')
+        add = dialog.addButton('Добавить и открыть параметры', QMessageBox.ButtonRole.AcceptRole)
+        remove = dialog.addButton('Убрать из списка', QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton('Отмена', QMessageBox.ButtonRole.RejectRole)
+        dialog.exec()
+        selected = dialog.clickedButton()
+        if selected not in (add, remove):
+            return
+        try:
+            configure(selected == add)
+            if selected == add:
+                os.startfile('ms-settings:defaultapps?registeredAppUser=Rabpartia')
+            else:
+                self.alert('Регистрация Rabpartia для .ass удалена.')
+        except OSError as exc:
+            QMessageBox.warning(self, 'Открытие ASS', str(exc))
 
     def title(self):
         name = self.path.name if self.path else 'Новые субтитры'

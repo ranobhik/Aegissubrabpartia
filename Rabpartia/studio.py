@@ -105,6 +105,7 @@ class Worker(QThread):
         super().__init__(parent)
         self.work, self.callback = work, callback
         self.error = None
+        self.cancelled = False
 
     def tick(self, value):
         if self.isInterruptionRequested():
@@ -114,6 +115,9 @@ class Worker(QThread):
     def run(self):
         try:
             self.result = self.work(self.tick)
+        except InterruptedError as exc:
+            self.cancelled = True
+            self.error = str(exc)
         except Exception as exc:
             self.error = str(exc) or repr(exc)
 
@@ -395,6 +399,15 @@ class Studio(QWidget):
         self.delay = spin(-3600000, 3600000, 0, ' мс')
         grid.addLayout(row('Название', self.name, 'Язык', self.lang, 'Сдвиг', self.delay))
         self.keep = [check('Главы'), check('Вложения и шрифты'), check('Субтитры', False)]
+        self.make_mp4 = check('После сборки MKV создать рядом MP4', False)
+        self.mp4_audio = combo(['Без потерь · WAV 16/24 бит → ALAC', 'Совместимость · AAC 320 кбит/с'])
+        self.mp4_audio.setEnabled(False)
+        self.make_mp4.toggled.connect(self.mp4_audio.setEnabled)
+        grid.addLayout(row(self.make_mp4, 'Звук MP4', self.mp4_audio, None))
+        note = QLabel('MP4: видео без перекодирования и новая озвучка. Отдельные субтитры и шрифты остаются только в MKV.')
+        note.setObjectName('muted')
+        note.setWordWrap(True)
+        grid.addWidget(note)
         grid.addLayout(row('Оставить:', *self.keep, None, self.btn('Собрать MKV…', self.mux, primary=True)))
         layout.addWidget(mux)
         layout.addStretch()
@@ -453,7 +466,9 @@ class Studio(QWidget):
         job.deleteLater()
         if job.error:
             self.status.setText('Задача остановлена')
-            if not job.isInterruptionRequested() and job.error != 'Операция отменена':
+            if job.cancelled:
+                self.status.setText(job.error)
+            else:
                 QMessageBox.warning(self, 'Задача не завершена', job.error)
             return
         self.status.setText('Готово' + (': ' + str(job.result) if isinstance(job.result, (Path,str)) else ''))
@@ -598,7 +613,10 @@ class Studio(QWidget):
             ch, fonts, subs = [box.isChecked() for box in self.keep]
             opts = dict(mux=True, audio=audio, name=self.name.text(), delay=self.delay.value(),
                         lang=self.lang.currentText(), chapters=ch, fonts=fonts, subs=subs)
-            self.start('Сборка MKV', lambda tick: media.render(src, dest, opts, tick))
+            if self.make_mp4.isChecked():
+                opts['mp4'] = 'aac' if self.mp4_audio.currentIndex() else 'lossless'
+            title = 'Сборка MKV → MP4' if opts.get('mp4') else 'Сборка MKV'
+            self.start(title, lambda tick: media.assemble(src, dest, opts, tick))
 
     @guarded
     def sounds(self):
@@ -653,6 +671,7 @@ class Studio(QWidget):
                     subtitles=str(self.ui.path or ''), position=self.ui.wave.position,
                     delay=self.delay.value(), language=self.lang.currentText(), tab=self.tabs.currentIndex(),
                     engine=self.engine.currentIndex(), fmt=self.format.currentIndex(), current=self.current.isChecked(),
+                    make_mp4=self.make_mp4.isChecked(), mp4_audio=self.mp4_audio.currentIndex(),
                     keep=[b.isChecked() for b in self.keep], track=self.track.currentIndex(),
                     profiles=[p.settings() for p in (self.profile,self.final_profile)])
         target = QSaveFile(str(path))
@@ -698,6 +717,8 @@ class Studio(QWidget):
         self.engine.setCurrentIndex(data['engine'])
         self.format.setCurrentIndex(data['fmt'])
         self.current.setChecked(data['current'])
+        self.make_mp4.setChecked(data.get('make_mp4', False))
+        self.mp4_audio.setCurrentIndex(data.get('mp4_audio', 0))
         for b, flag in zip(self.keep, data['keep']):
             b.setChecked(flag)
         self.tabs.setCurrentIndex(data['tab'])

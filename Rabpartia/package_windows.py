@@ -56,7 +56,7 @@ def build():
     base = Path(sys.base_prefix)
     runtime = DEST / 'runtime'
     runtime.mkdir(parents=True)
-    for name in ('python.exe', 'python3.dll', 'python312.dll', 'LICENSE.txt'):
+    for name in ('python.exe', 'pythonw.exe', 'python3.dll', 'python312.dll', 'LICENSE.txt'):
         shutil.copy2(base / name, runtime)
     for dll in base.glob('vcruntime*.dll'):
         shutil.copy2(dll, runtime)
@@ -68,7 +68,7 @@ def build():
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
     engines()
-    for name in ('anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
+    for name in ('association.py', 'anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
                  'presets.py', 'find_replace.py', 'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
@@ -78,8 +78,9 @@ def build():
     archive = shutil.make_archive(str(DEST.parent / 'Rabpartia-Windows-x64'), 'zip',
                                   root_dir=DEST.parent, base_dir=DEST.name)
     print(archive)
-    # Runtime and engines unchanged since rabpartia-4-1.
+    # Older runtimes need the windowed launcher for file associations.
     with zipfile.ZipFile(DEST.parent / 'Rabpartia-Update.zip', 'w', zipfile.ZIP_DEFLATED) as update:
+        update.write(runtime / 'pythonw.exe', 'Rabpartia/runtime/pythonw.exe')
         for item in sorted(DEST.iterdir()):
             if item.is_file():
                 update.write(item, item.relative_to(DEST.parent))
