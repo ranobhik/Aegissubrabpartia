@@ -2,11 +2,15 @@
 import json
 import os
 from pathlib import Path
+from functools import lru_cache
 import re
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 
 import av
+from media import open_local
+
+from project import read_json
 
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / 'engines'
@@ -14,12 +18,14 @@ ANIME = ROOT / 'anime.json'
 
 
 def presets(path):
-    data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    data = read_json(path)
     def flatten(items):
         for item in items:
             if item.get('Folder'):
                 yield from flatten(item['ChildrenArray'])
             elif 'VideoEncoder' in item:
+                if not isinstance(item.get('PresetName'), str) or not isinstance(item['VideoEncoder'], str):
+                    raise ValueError('Повреждено имя или кодек пресета HandBrake.')
                 yield item
     items = list(flatten(data['PresetList']))
     if not items:
@@ -28,14 +34,22 @@ def presets(path):
 
 
 def duration(path):
-    with av.open(str(path)) as src:
+    with open_local(path) as src:
         return (src.duration or 0) / av.time_base
 
 
+@lru_cache(maxsize=4)
 def executable(name):
     if name == 'ffmpeg':
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        # Portable releases must use the packaged binary, never a PATH fallback.
+        if os.name != 'nt':
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        binaries = Path(imageio_ffmpeg.__file__).parent / 'binaries'
+        matches = list(binaries.glob('ffmpeg*.exe'))
+        if len(matches) != 1 or not matches[0].is_file():
+            raise FileNotFoundError('Проверьте комплектность runtime: нужен штатный FFmpeg.')
+        return str(matches[0])
     folder = 'hb' if name == 'HandBrakeCLI' else 'mkvtoolnix'
     path = TOOLS / folder / (name + '.exe')
     if not path.is_file():
@@ -45,6 +59,9 @@ def executable(name):
 
 def run(tool, args, tick, cwd=None, progress_seconds=0):
     # Log to a temporary file: HandBrake emits carriage returns, mkvmerge -J JSON.
+    tick(-1)
+    if tool == 'ffmpeg':
+        args = ['-nostdin', '-protocol_whitelist', 'file,pipe', *args]
     if progress_seconds:
         args = ['-progress', 'pipe:1', '-nostats', *args]
     cmd = [executable(tool), *map(str, args)]
@@ -73,13 +90,17 @@ def run(tool, args, tick, cwd=None, progress_seconds=0):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-            log.seek(0)
-            text = log.read().decode('utf-8-sig', 'replace')
-            # MKVToolNix returns 1 for warnings, 2 for failure.
+            # Keep only the diagnostic tail of long transcodes. Only -J needs all stdout.
             if proc.returncode and not (tool.startswith('mkv') and proc.returncode == 1):
-                err.seek(0)
-                raise RuntimeError(tool + ': ' + (text + err.read().decode('utf8', 'replace'))[-1600:])
-            return text
+                tails = []
+                for stream in (log, err):
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1600))
+                    tails.append(stream.read().decode('utf8', 'replace'))
+                raise RuntimeError(tool + ': ' + '\n'.join(tails))
+            if tool == 'mkvmerge' and '-J' in args:
+                log.seek(0)
+                return log.read().decode('utf-8-sig', 'replace')
+            return ''
 
 
 def identify(path, tick):
@@ -114,7 +135,11 @@ def publish(src, dst):
         raise RuntimeError('Нет результата: ' + dst.name)
     if dst.exists():
         raise FileExistsError('Уже существует: ' + str(dst))
-    src.rename(dst)  # same volume; Windows refuses existing destinations
+    if os.name == 'nt':
+        src.rename(dst)  # Windows refuses existing destinations atomically.
+    else:
+        os.link(src, dst)
+        src.unlink()
 
 
 def extract(path, folder, selection, tick):
@@ -126,6 +151,8 @@ def extract(path, folder, selection, tick):
             for _, kind, index, suffix in selection:
                 if kind != mode:
                     continue
+                if not suffix or any(c in suffix for c in '/\\:\0'):
+                    raise ValueError('Недопустимое имя дорожки.')
                 dest = folder / (path.stem + '.' + suffix)
                 part = Path(tmp) / dest.name
                 pairs.append((part, dest))
@@ -145,6 +172,9 @@ def extract(path, folder, selection, tick):
         else:
             run('mkvextract', args, tick)
         tick(99)
+        for part, dest in pairs:
+            if not part.is_file() or not part.stat().st_size:
+                raise ValueError(f'Пустая дорожка: {dest.name}. Снимите её отметку и повторите.')
         for part, dest in pairs:
             publish(part, dest)
         return [dst for _, dst in pairs]
@@ -172,7 +202,7 @@ def render(source, dest, settings, tick, ass=None):
             for key, flag in [('subs','--no-subtitles'), ('fonts','--no-attachments'), ('chapters','--no-chapters')]:
                 if not settings[key]:
                     args.append(flag)
-            args += [source, '--language', '0:' + settings['lang'], '--track-name', '0:' + settings['name'],
+            args += [source, '--no-video', '--no-subtitles', '--no-attachments', '--no-chapters', '--language', '0:' + settings['lang'], '--track-name', '0:' + settings['name'],
                      '--default-track-flag', '0:yes', '--sync', f"0:{settings['delay']}", settings['audio']]
             run('mkvmerge', args, tick)
         elif ass and settings.get('libass'):
@@ -184,8 +214,8 @@ def render(source, dest, settings, tick, ass=None):
                     if f.suffix.lower() in ('.ttf', '.otf', '.ttc'):
                         shutil.copy(f, work / 'fonts')
                 filt += ':fontsdir=fonts'
-            run('ffmpeg', ['-i', source, '-map', '0:v:0', '-map', '0:a:0?', '-vf', filt,
-                           '-c:v', 'libx264', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', out], tick, work)
+            run('ffmpeg', ['-i', source, '-map', '0:V:0', '-map', '0:a:0?', '-vf', filt,
+                           '-c:v', 'libx264', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', out], tick, work, progress_seconds=duration(source))
         else:
             data, items = presets(settings['preset'])
             preset = items[settings['index']]
@@ -207,7 +237,7 @@ def render(source, dest, settings, tick, ass=None):
                 args += ['-s', 'none', '--ssa-file', 'captions.ass', '--ssa-burn=1']
             run('HandBrakeCLI', args, tick, work)
         tick(99)
-        with av.open(str(out)) as check:
+        with open_local(out) as check:
             if not check.streams.video or (settings.get('mux') and len(check.streams.audio) != 1):
                 raise ValueError('Не удалось проверить дорожки результата.')
         publish(out, dest)
@@ -216,7 +246,7 @@ def render(source, dest, settings, tick, ass=None):
 
 def mp4_copy(source, dest, mode, tick):
     """Copy video unchanged. Never silently reduce PCM precision in lossless mode."""
-    with av.open(str(source)) as movie:
+    with open_local(source) as movie:
         audio = movie.streams.audio[0].name
     if audio == 'aac' or (mode == 'lossless' and audio in ('alac', 'mp3')):
         encoding = ['-c:a', 'copy']
@@ -230,9 +260,10 @@ def mp4_copy(source, dest, mode, tick):
     with TemporaryDirectory(dir=dest.parent) as tmp:
         out = Path(tmp) / 'result.mp4'
         run('ffmpeg', ['-v', 'error', '-i', source, '-map', '0:V:0', '-map', '0:a:0',
-                       '-map_chapters', '0', '-c:v', 'copy', *encoding, '-movflags', '+faststart', out], tick)
+                       '-map_chapters', '0', '-c:v', 'copy', *encoding, '-movflags', '+faststart', out], tick,
+            progress_seconds=duration(source))
         tick(99)
-        with av.open(str(out)) as result:
+        with open_local(out) as result:
             if not result.streams.video or len(result.streams.audio) != 1:
                 raise ValueError('Не удалось проверить дорожки MP4.')
         publish(out, dest)

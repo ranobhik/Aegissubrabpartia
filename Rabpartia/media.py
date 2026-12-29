@@ -5,11 +5,16 @@ import numpy as np
 from subtitles import MAX_MS
 
 
+def open_local(path):
+    # Keep PyAV from following network protocols embedded in local playlists.
+    return av.open(str(path), options={'protocol_whitelist': 'file'})
+
+
 def envelope(path, cancelled=lambda: False):
     rate, block = 12000, 120
     peaks = np.zeros(6000, dtype=np.float32)
     used = 0
-    with av.open(str(path)) as media:
+    with open_local(path) as media:
         if not media.streams.audio:
             return peaks[:0]
         stream = media.streams.audio[0]
@@ -48,7 +53,9 @@ def envelope(path, cancelled=lambda: False):
             used = max(used, end)
     if cancelled():
         return None
-    return np.minimum(peaks[:used], 1.0)
+    peaks = peaks[:used]
+    np.nan_to_num(peaks, copy=False, nan=0., posinf=1.)
+    return np.minimum(peaks, 1.0, out=peaks)
 
 
 class FrameReader:
@@ -88,7 +95,8 @@ class FrameReader:
         if cancelled() or self.current is None:
             return None
         # Cap conversion cost for 4K sources; the editor only displays a preview.
-        width = min(1920, self.current.width)
-        height = max(1, round(self.current.height * width / self.current.width))
+        scale = min(1., 1920 / max(self.current.width, self.current.height))
+        width = max(1, round(self.current.width * scale))
+        height = max(1, round(self.current.height * scale))
         rgb = self.current.reformat(width=width, height=height, format='rgb24')
         return np.ascontiguousarray(rgb.to_ndarray())

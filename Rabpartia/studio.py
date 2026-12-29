@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 from time import monotonic
 
-import av
+from media import open_local
 import pysubs2
-from PySide6.QtCore import QSaveFile, QIODevice, QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QSaveFile, QIODevice, QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
 import converter
 import pipeline as media
 from sounds import analyse, CATEGORIES, detect
-from subtitles import clock, read
+from subtitles import clock, read, validate_ass
+from project import FIELDS, load_project
 
 VIDEO = 'Видео (*.mkv *.mp4 *.mks)'
 AUDIO = 'Звук (*.wav *.flac *.aac *.m4a *.mp3)'
@@ -133,6 +134,7 @@ class Profile(QGroupBox):
                                     ui.button('Сохранить как…', self.export)))
         self.advanced = check('Изменить параметры', False)
         self.details = QLabel()
+        self.details.setTextFormat(Qt.TextFormat.PlainText)
         layout.addRow(self.advanced, self.details)
         self.panel = QWidget()
         self.panel.setVisible(False)
@@ -153,8 +155,9 @@ class Profile(QGroupBox):
         layout.addRow(self.panel)
         self.add(media.ANIME)
 
-    def add(self, path):
-        _, items = media.presets(path)
+    def add(self, path, items=None):
+        if items is None:
+            _, items = media.presets(path)
         for i, item in enumerate(items):
             self.list.addItem(item['PresetName'], (str(path), i))
 
@@ -222,7 +225,8 @@ class Review(QDialog):
         self.setWindowTitle('YAMNet   /   Проверка звуков')
         self.resize(820, 680)
         self.analysis = analysis
-        self.intervals = [(e.start, e.end) for e in ui.lines if e.is_text and e.style != 'Sounds']
+        self.intervals = [(e.start, e.end) for e in ui.lines
+                          if e.is_text and e.style != 'Sounds' and e.effect != 'YAMNet']
         self.existing = {(e.start, e.end) for e in ui.lines if e.style == 'Sounds' or e.effect == 'YAMNet'}
         self.audio = QAudioOutput(self)
         self.player = QMediaPlayer(self)
@@ -298,7 +302,10 @@ class Studio(QWidget):
         super().__init__()
         self.ui = ui
         self.btn = ui.button
-        self.job = self.project = None
+        self.job = self.project = self.probe = None
+        self.diff = None
+        self.probe_timer = QTimer(self, singleShot=True, interval=120)
+        self.probe_timer.timeout.connect(self.probe_durations)
         self.tabs = QTabWidget()
         self.build_prep()
         self.tabs.addTab(editor, '02    Работа с субтитрами')
@@ -313,6 +320,8 @@ class Studio(QWidget):
         tools.setLayout(toolbar)
         self.tabs.setCornerWidget(tools)
         self.status = QLabel('')
+        for label in (self.status, self.info, self.lengths):
+            label.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setMinimumWidth(0)
         self.status.setWordWrap(True)
         self.progress = QProgressBar()
@@ -552,15 +561,46 @@ class Studio(QWidget):
             self.current.setChecked(False)
 
     def compare(self, _):
+        # Several fields can change during a project load or one Explorer drop.
         self.diff = None
+        self.probe_timer.stop()
         self.lengths.clear()
         if self.audio.text() and self.video.text():
-            try:
-                v, a = [round(media.duration(existing(w))*1000) for w in (self.video, self.audio)]
-                self.diff = a-v
-                self.lengths.setText(f'Видео  {clock(v)}     Звук  {clock(a)}     Разница  {a-v:+} мс')
-            except Exception as exc:
-                self.lengths.setText(str(exc))
+            self.lengths.setText('Проверяем длительность…')
+            self.probe_timer.start()
+
+    def probe_durations(self):
+        if self.probe:
+            return  # finished() will check for a newer pair
+        pair = self.video.text(), self.audio.text()
+        if not all(pair):
+            return
+
+        def measure(tick):
+            times = []
+            for filename in pair:
+                tick(-1)
+                if not Path(filename).is_file():
+                    raise FileNotFoundError(filename)
+                times.append(round(media.duration(Path(filename).resolve()) * 1000))
+            return times
+
+        self.probe = Worker(measure, None, self)
+        self.probe.pair = pair
+        self.probe.finished.connect(self.durations_ready)
+        self.probe.start()
+
+    def durations_ready(self):
+        task, self.probe = self.probe, None
+        task.deleteLater()
+        if task.pair != (self.video.text(), self.audio.text()):
+            self.compare(None)
+        elif task.error:
+            self.lengths.setText(task.error)
+        else:
+            v, a = task.result
+            self.diff = a - v
+            self.lengths.setText(f'Видео  {clock(v)}     Звук  {clock(a)}     Разница  {a-v:+} мс')
 
     def interrupt(self):
         if self.job:
@@ -596,6 +636,8 @@ class Studio(QWidget):
         job.deleteLater()
         if job.error:
             self.status.setText('Задача остановлена')
+            if self.info.text() == 'Чтение дорожек…':
+                self.info.setText('Анализ не завершён. Выберите файл повторно.')
             if job.cancelled:
                 self.status.setText(job.error)
             else:
@@ -656,7 +698,8 @@ class Studio(QWidget):
         def ready(paths):
             self.status.setText(f'Извлечено: {len(paths)}   ·   {dest}')
             if edit:
-                self.ui.open_subs(next(f for f in paths if f.suffix in ('.ass','.srt')))
+                if not self.ui.open_subs(next(f for f in paths if f.suffix in ('.ass','.srt'))):
+                    return
                 if src.suffix.lower() != '.mks':
                     self.edit_video(Path(self.proxy.text()) if self.proxy.text() else src)
                 else:
@@ -692,9 +735,11 @@ class Studio(QWidget):
         dest = self.target(src, ' — работа', '.mp4', True)
         if dest:
             settings = dict(self.profile.settings(), track=self.track.currentIndex())
+            previous = self.ui.player.source()
+            auto = self.auto.isChecked()
             def ready(path):
                 self.proxy.setText(str(path))
-                if self.auto.isChecked():
+                if auto and self.ui.player.source() == previous and self.tabs.currentIndex() == 0:
                     self.edit_video(path)
             self.start('Сжатие MP4', lambda tick: media.render(src, dest, settings, tick), ready)
 
@@ -723,18 +768,19 @@ class Studio(QWidget):
         doc = self.ui.model.doc if self.current.isChecked() else read(existing(self.sub))
         if not doc.events:
             raise ValueError('Нет реплик для прожига.')
+        validate_ass(doc)
         ass = doc.to_string('ass').encode('utf-8-sig')
         dest = self.target(src, ' — прожиг', '.' + self.format.currentText().lower())
         if dest:
-            opts = dict(self.final_profile.settings(), libass=bool(self.engine.currentIndex()),
-                        fonts_dir=self.fonts_dir.text())
+            opts = (dict(libass=True, fonts_dir=self.fonts_dir.text()) if self.engine.currentIndex()
+                    else self.final_profile.settings())
             self.start('Прожиг субтитров', lambda tick: media.render(src, dest, opts, tick, ass))
 
     @guarded
     def mux(self):
         src, audio = existing(self.video), existing(self.audio)
         if self.diff is None:
-            raise ValueError('Не удалось проверить длительность.')
+            raise ValueError(self.lengths.text() or 'Не удалось проверить длительность.')
         if abs(self.diff) > 500 and QMessageBox.question(self,'Проверьте синхронизацию',
                 self.lengths.text() + '\nПродолжить?') != QMessageBox.StandardButton.Yes:
             return
@@ -761,7 +807,9 @@ class Studio(QWidget):
             choice = pick(self, 'Видео и звук (*.*)')
             if not choice:
                 return
-        with av.open(choice) as src:
+        if not Path(choice).is_file():
+            raise FileNotFoundError(choice)
+        with open_local(choice) as src:
             tracks = [f"{i+1} · {s.metadata.get('language','')} · {s.metadata.get('title','')} · {s.name}"
                       for i,s in enumerate(src.streams.audio)]
         if not tracks:
@@ -773,8 +821,9 @@ class Studio(QWidget):
                 return
             track = tracks.index(label)
         doc = self.ui.model.doc
+        previous = self.ui.player.source()
         def ready(data):
-            if doc is not self.ui.model.doc:
+            if doc is not self.ui.model.doc or previous != self.ui.player.source():
                 raise ValueError('Документ сменился. Повторите анализ для нового документа.')
             self.ui.player.pause()
             dlg = Review(self.ui, choice, track, data)
@@ -783,10 +832,7 @@ class Studio(QWidget):
                     self.ui.add_sounds(dlg.events())
             finally:
                 dlg.deleteLater()
-        self.start('YAMNet · анализ звуков', lambda tick: analyse(choice, track, tick), ready)
-
-    def fields(self):
-        return ('raw','video','out','proxy','audio','name','sub','fonts_dir')
+        self.start('YAMNet · анализ звуков', lambda tick: analyse(choice, track, tick, compact=True), ready)
 
     @guarded
     def save_project(self):
@@ -795,8 +841,10 @@ class Studio(QWidget):
         name = QFileDialog.getSaveFileName(self, 'Сохранить проект', str(self.project or 'Серия.rabpartia'), PROJECT)[0]
         if not name:
             return
-        path = Path(name if name.lower().endswith('.rabpartia') else name+'.rabpartia')
-        data = {k:getattr(self,k).text() for k in self.fields()}
+        path = self.ui.output_path(name, '.rabpartia')
+        if not path:
+            return
+        data = {k:getattr(self,k).text() for k in FIELDS}
         data.update(version=1, media=self.ui.player.source().toLocalFile(),
                     subtitles=str(self.ui.path or ''), position=self.ui.wave.position,
                     delay=self.delay.value(), language=self.lang.currentText(), tab=self.tabs.currentIndex(),
@@ -818,20 +866,51 @@ class Studio(QWidget):
         path = path or pick(self, PROJECT)
         if not path:
             return
-        data = json.loads(Path(path).read_text(encoding='utf8'))
-        if data['version'] != 1:
-            raise ValueError('Неизвестная версия проекта.')
-        doc = read(data['subtitles']) if data['subtitles'] else pysubs2.SSAFile()
+        data = load_project(path)
+        # Check references before discarding any current UI state. Do not follow
+        # a network share from a project without explicit user confirmation.
+        refs = [data[k] for k in FIELDS if k != 'name'] + [data['media'], data['subtitles']]
+        refs += [opts['preset'] for opts in data['profiles']]
+        if any(ref.replace('\\', '/').startswith('//') for ref in refs):
+            if QMessageBox.question(self, 'Сетевые файлы', 'Проект ссылается на сетевые пути. Разрешить доступ?',
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        imported = []
+        for opts in data['profiles']:
+            preset = Path(opts['preset'])
+            if not preset.is_file():
+                if preset.name != media.ANIME.name:
+                    if QMessageBox.question(self, 'Не найден пресет',
+                                            f'{preset}\nОткрыть проект с пресетом «Аниме 1080»?',
+                                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                            QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                        return
+                preset = media.ANIME
+                opts['index'] = 0
+            _, items = media.presets(preset)
+            if opts['index'] >= len(items):
+                raise ValueError(f'Пресет не найден: {preset}')
+            imported.append((preset, items))
         if not self.ui.confirm_loss():
             return
+        # Save may have just rewritten the very ASS referenced by this project.
+        doc = read(data['subtitles']) if data['subtitles'] else pysubs2.SSAFile()
         self.project = Path(path)
-        self.ui.set_document(doc, Path(data['subtitles']) if data['subtitles'] else None)
         self.ui.stop_jobs()
         self.ui.current_job = self.ui.video_job = None
+        self.ui.player.stop()
         self.ui.player.setSource(QUrl())
+        self.ui.seek_timer.stop()
+        self.ui.pending_seek = self.ui.stop_at = None
+        self.ui.wave.position = self.ui.wave.duration = 0
+        self.ui.set_document(doc, Path(data['subtitles']) if data['subtitles'] else None)
         self.ui.preview.image = type(self.ui.preview.image)()
         self.ui.preview.name = ''
         self.ui.wave.peaks = self.ui.wave.cached = None
+        self.ui.hint('')
+        self.ui.refresh_preview()
+        self.ui.preview.update()
         self.tracks.clear()
         self.track.clear()
         self.track.addItem('По пресету')
@@ -839,8 +918,11 @@ class Studio(QWidget):
         if Path(data['raw']).is_file():
             self.set_raw(Path(data['raw']))
             if self.job:
-                self.job.finished.connect(lambda: self.track.setCurrentIndex(max(0,data['track'])))
-        for k in self.fields():
+                def restore_track():
+                    index = data['track']
+                    self.track.setCurrentIndex(index if 0 <= index < self.track.count() else 0)
+                self.job.finished.connect(restore_track)
+        for k in FIELDS:
             getattr(self,k).setText(data[k])
         self.delay.setValue(data['delay'])
         self.lang.setCurrentText(data['language'])
@@ -854,14 +936,18 @@ class Studio(QWidget):
         self.tabs.setCurrentIndex(data['tab'])
         if Path(data['media']).is_file():
             self.ui.open_media(Path(data['media']))
-            self.ui.seek(data['position'])
-        for profile, opts in zip((self.profile,self.final_profile), data['profiles']):
+        self.ui.seek(data['position'])
+        self.ui.wave.reveal(data['position'])
+        for profile, opts, (preset, items) in zip((self.profile,self.final_profile), data['profiles'], imported):
             profile.list.setCurrentIndex(0)
             profile.reset(0)
-            if Path(opts['preset']).is_file() and Path(opts['preset']) != media.ANIME:
-                offset = profile.list.count()
-                profile.add(opts['preset'])
-                profile.list.setCurrentIndex(offset + opts['index'])
+            if preset != media.ANIME:
+                index = next((i for i in range(profile.list.count())
+                              if tuple(profile.list.itemData(i)) == (str(preset), opts['index'])), None)
+                if index is None:
+                    index = profile.list.count() + opts['index']
+                    profile.add(preset, items)
+                profile.list.setCurrentIndex(index)
             if 'changes' in opts:
                 c = opts['changes']
                 profile.advanced.setChecked(True)

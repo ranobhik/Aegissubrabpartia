@@ -32,6 +32,69 @@ def make_movie(path):
 
 
 class Core(unittest.TestCase):
+    def test_index_against_scan(self):
+        import random
+        rng = random.Random(123)
+        for size in (0, 31, 32, 64, 65, 257, 2001):
+            lines = [pysubs2.SSAEvent(start=i*100, end=i*100+rng.randrange(1, 900)) for i in range(size)]
+            lines.append(pysubs2.SSAEvent(start=0, end=300000))
+            rng.shuffle(lines)
+            index = TimeIndex(lines)
+            for _ in range(80):
+                a = rng.randrange(0, (size+1)*100)
+                b = a + rng.randrange(1, 20000)
+                expected = [i for i in index.rows if lines[i].start < b and lines[i].end > a]
+                self.assertEqual(index.between(a, b), expected)
+
+    def test_dialogue_filter(self):
+        from sounds import detect, REVIEW_COLUMNS
+        scores = np.zeros((600, 521), dtype='f')
+        scores[1::3, 13] = .95
+        rms = np.zeros(600*24, dtype='f')
+        rms[40::72] = 1
+        hits = detect((scores,rms,288000), ['смех'], .3, 500, [], 50)
+        self.assertEqual(len(hits), 200)
+        intervals = [(i, i+160) for i in range(0,288000,420)]
+        # Duplicate and nested intervals must not count the same milliseconds twice.
+        expected = [hit for hit in hits if sum(max(0,min(b,hit[1])-max(a,hit[0]))
+                    for a,b in intervals)*2 < hit[1]-hit[0]]
+        intervals.extend([(a,b-10) for a,b in intervals])
+        compact = scores[:,:REVIEW_COLUMNS].copy()
+        self.assertEqual(detect((compact,rms,288000), ['смех'], .3, 500, intervals, 50), expected)
+
+    def test_publish_and_cancel(self):
+        from unittest.mock import patch
+        import pipeline as m
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dest, src = root/'dest.mkv', root/'src.mkv'
+            src.write_bytes(b'new')
+            dest.write_bytes(b'old')
+            with self.assertRaises(FileExistsError):
+                m.publish(src, dest)
+            self.assertEqual(dest.read_bytes(), b'old')
+            with self.assertRaises(ValueError):
+                m.extract(src, root, [('name','tracks',1,'../bad.ass')], lambda n: None)
+            def cancel(n):
+                raise InterruptedError()
+            with patch('pipeline.subprocess.Popen') as proc, self.assertRaises(InterruptedError):
+                m.run('ffmpeg', ['-version'], cancel)
+            proc.assert_not_called()
+            self.assertEqual(set(root.iterdir()), {src, dest})
+
+    def test_atomic_save_failure(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder)/'test.ass'
+            doc = pysubs2.SSAFile()
+            doc.events.append(pysubs2.SSAEvent(text='До'))
+            write(doc, dest)
+            doc[0].text = 'После'
+            with patch('subtitles.os.replace', side_effect=PermissionError), self.assertRaises(PermissionError):
+                write(doc, dest)
+            self.assertEqual(read(dest)[0].text, 'До')
+            self.assertEqual(list(Path(folder).iterdir()), [dest])
+
     def test_ffmpeg_tools(self):
         import converter as c
         import pipeline as m
@@ -180,6 +243,9 @@ class Core(unittest.TestCase):
             self.assertEqual(read(extracted[0])[0].text,'TEST')
             scores,_,_ = analyse(raw,0,tick)
             self.assertEqual(scores.shape[1],521)
+            compact, _, _ = analyse(raw,0,tick,compact=True)
+            self.assertEqual(compact.shape[1],55)
+            np.testing.assert_allclose(scores[:,:55], compact, atol=1e-6)
             profile = dict(preset=m.ANIME,index=0)
             mp4 = m.render(raw, root/'Работа.mp4',profile,tick)
             for i,path in enumerate((raw, mp4)):
@@ -308,6 +374,87 @@ class Desktop(unittest.TestCase):
         cls.app.setStyleSheet((HERE / 'theme.qss').read_text(encoding='utf8'))
         if (Path.cwd() / 'runtime').is_dir():
             assert HERE == Path.cwd(), 'Test the packaged editor, not the source checkout'
+
+    def test_backup_and_reload(self):
+        from main import Editor, QMessageBox
+        from unittest.mock import patch
+        import json
+        ui = Editor()
+        s = ui.studio
+        try:
+            with tempfile.TemporaryDirectory() as folder, patch('main.HERE', Path(folder)):
+                root = Path(folder)
+                for number in ('one','two'):
+                    path = root/number/'Серия.ass'
+                    path.parent.mkdir()
+                    doc = pysubs2.SSAFile()
+                    doc.events.append(pysubs2.SSAEvent(text='Текст'))
+                    ui.set_document(doc, path)
+                    ui.text.setPlainText(number)
+                    ui.backup()
+                    with patch('main.write') as save:
+                        ui.backup()
+                        save.assert_not_called()
+                    ui.text.setPlainText(number+'!')
+                    ui.backup()
+                    self.assertTrue(ui.save())
+                saves = (root/'data').glob('*.autosave.ass')
+                self.assertEqual(sorted(read(p)[0].text for p in saves), ['one!', 'two!'])
+                project = root/'тест.rabpartia'
+                s.profile.advanced.setChecked(True)
+                ui.seek(600)
+                with patch('studio.QFileDialog.getSaveFileName', return_value=(str(project),'')):
+                    s.save_project()
+                ui.text.setPlainText('Новая версия')
+                with patch('main.QMessageBox.question', return_value=QMessageBox.StandardButton.Save):
+                    s.open_project(project)
+                self.assertEqual(ui.lines[0].text, 'Новая версия')
+                self.assertEqual(ui.wave.position, 600)
+                self.assertTrue(s.profile.advanced.isChecked())
+                before = ui.model.doc
+                bad = json.loads(project.read_text(encoding='utf8'))
+                bad['profiles'][0]['changes']['VideoQualitySlider'] = 'bad'
+                project.write_text(json.dumps(bad), encoding='utf8')
+                with patch('studio.QMessageBox.warning') as warn:
+                    s.open_project(project)
+                    warn.assert_called_once()
+                self.assertIs(before, ui.model.doc)
+                bad['profiles'][0]['changes']['VideoQualitySlider'] = 24
+                bad['raw'] = '//example.invalid/share/test.mkv'
+                project.write_text(json.dumps(bad), encoding='utf8')
+                with patch('studio.QMessageBox.question', return_value=QMessageBox.StandardButton.No) as confirm:
+                    s.open_project(project)
+                    confirm.assert_called_once()
+                self.assertIs(before, ui.model.doc)
+        finally:
+            ui.history.setClean()
+            ui.close()
+
+    def test_duration_probe(self):
+        from main import Editor
+        from unittest.mock import patch
+        from PySide6.QtTest import QTest
+        ui = Editor()
+        s = ui.studio
+        try:
+            with tempfile.TemporaryDirectory() as folder, patch('studio.media.duration',
+                    side_effect=lambda path: float(path.stem)):
+                for name in ('1.mkv','2.wav','3.wav'):
+                    (Path(folder)/name).touch()
+                s.video.setText(str(Path(folder)/'1.mkv'))
+                s.audio.setText(str(Path(folder)/'2.wav'))
+                s.probe_timer.stop()
+                s.probe_durations()
+                s.audio.setText(str(Path(folder)/'3.wav'))
+                deadline = time.monotonic() + 5
+                while s.diff is None and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                    time.sleep(.002)
+                self.assertEqual(s.diff, 2000)
+                s.audio.clear()
+                self.assertIsNone(s.diff)
+        finally:
+            ui.close()
 
     def test_sorting(self):
         from main import Editor

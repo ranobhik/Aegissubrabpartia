@@ -23,7 +23,9 @@ def download(url, sha, path):
                                              'Accept': 'application/vnd.github.raw+json'})
             with urllib.request.urlopen(request, timeout=90) as response, path.open('wb') as f:
                 shutil.copyfileobj(response, f)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            with path.open('rb') as archive:
+                digest = hashlib.file_digest(archive, 'sha256').hexdigest()
+            if digest != sha:
                 raise ValueError('Digest mismatch')
             return
         except Exception as error:
@@ -68,7 +70,7 @@ def build():
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
     engines()
-    for name in ('converter.py', 'association.py', 'anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
+    for name in ('project.py', 'converter.py', 'association.py', 'anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
                  'presets.py', 'find_replace.py', 'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
