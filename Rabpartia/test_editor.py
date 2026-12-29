@@ -32,6 +32,48 @@ def make_movie(path):
 
 
 class Core(unittest.TestCase):
+    def test_mp4_copy(self):
+        from unittest.mock import patch
+        import pipeline as m
+        tick = lambda n: None
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / 'Серия 1.mkv'
+            audio = root / 'дубляж.wav'
+            src = root / 'монтаж.mkv'
+            make_movie(video)
+            samples = np.arange(48000, dtype=np.int16)
+            with wave.open(str(audio),'wb') as f:
+                f.setparams((1,2,16000,0,'NONE','NONE'))
+                f.writeframes(samples.tobytes())
+            m.run('ffmpeg', ['-i', video, '-i', audio, '-c', 'copy', src], tick)
+            def frames(path):
+                with av.open(str(path)) as file:
+                    return [bytes(pkt) for pkt in file.demux(video=0) if pkt.size]
+            for mode, codec in [('lossless','alac'), ('aac','aac')]:
+                dest = root / (mode+'.mp4')
+                m.mp4_copy(src, dest, mode, tick)
+                self.assertEqual(frames(src), frames(dest))
+                with av.open(str(dest)) as file:
+                    self.assertEqual(file.streams.audio[0].name,codec)
+                    if mode == 'lossless':
+                        decoded = np.concatenate([f.to_ndarray().ravel() for f in file.decode(audio=0)])
+                        np.testing.assert_array_equal(decoded,samples)
+                with self.assertRaises(FileExistsError):
+                    m.assemble(video, dest.with_suffix('.mkv'), dict(mp4=mode), tick)
+            with patch.object(m, 'render', return_value=src), patch.object(m,'mp4_copy',side_effect=ValueError()):
+                with self.assertRaisesRegex(RuntimeError,'MKV сохранён'):
+                    m.assemble(video, src, dict(mp4='lossless'), tick)
+                self.assertTrue(src.is_file())
+
+    def test_ass_handler(self):
+        from association import entries
+        root = Path('Программы с пробелами') / 'Rabpartia'
+        values = entries(root)
+        commands = [value for path, _, value in values if path.endswith('command')]
+        self.assertEqual(commands, [f'"{root / "runtime" / "pythonw.exe"}" -B "{root / "main.py"}" "%1"'])
+        self.assertFalse(any('UserChoice' in path for path, _, _ in values))
+
     def test_stable_sort(self):
         from subtitles import sort_order
         lines = [pysubs2.SSAEvent(name=n, start=i*100, end=1000-i*100)
@@ -80,6 +122,14 @@ class Core(unittest.TestCase):
             doc.styles['Default'].fontsize = 24
             doc.events.append(pysubs2.SSAEvent(start=100,end=2700,text='TEST'))
             write(doc, ass)
+            # Open an ASS path via the bundled windowed interpreter without touching user defaults.
+            import subprocess
+            subprocess.run([str(m.ROOT / 'runtime' / 'pythonw.exe'), '-B', '-c',
+                            'import os,sys; os.environ["QT_QPA_PLATFORM"]="offscreen"; '
+                            'from main import QApplication,Editor,Path; app=QApplication([]); '
+                            'ui=Editor(); ui.open_path(Path(sys.argv[1])); '
+                            'assert ui.lines[0].text=="TEST"; ui.close()', ass],
+                           cwd=root, check=True, timeout=30)
             raw = root/'Оригинал.mkv'
             m.run('mkvmerge', ['-o',raw,src,wav,'--language','0:rus',ass],tick)
             info = m.identify(raw,tick)
@@ -90,8 +140,11 @@ class Core(unittest.TestCase):
             profile = dict(preset=m.ANIME,index=0)
             mp4 = m.render(raw, root/'Работа.mp4',profile,tick)
             for i,path in enumerate((raw, mp4)):
-                result = m.render(path,root/f'финал{i}.mkv',dict(mux=True,lang='rus',name='Дубляж',
+                result = root/f'финал{i}.mkv'
+                m.assemble(path,result,dict(mux=True,mp4='lossless',lang='rus',name='Дубляж',
                                   audio=wav,delay=0,fonts=True,subs=False,chapters=True),tick)
+                with av.open(str(result.with_suffix('.mp4'))) as movie:
+                    self.assertEqual(movie.streams.audio[0].name,'alac')
                 with av.open(str(result)) as movie:
                     self.assertEqual(movie.streams.audio[0].name,'pcm_s16le')
                     self.assertEqual(len(movie.streams.subtitles),0)
@@ -263,12 +316,18 @@ class Desktop(unittest.TestCase):
                 ui.history.redo()
                 ui.path = path.with_suffix('.ass')
                 ui.save()
+                s.make_mp4.setChecked(True)
+                s.mp4_audio.setCurrentIndex(1)
                 s.delay.setValue(123)
                 with patch('studio.QFileDialog.getSaveFileName', return_value=(str(path),'')):
                     s.save_project()
                 ui.new()
+                s.make_mp4.setChecked(False)
+                s.mp4_audio.setCurrentIndex(0)
                 s.delay.setValue(0)
                 s.open_project(path)
+                self.assertTrue(s.make_mp4.isChecked())
+                self.assertEqual(s.mp4_audio.currentIndex(),1)
                 self.assertEqual(s.delay.value(),123)
                 self.assertEqual(ui.lines[0].text,'*звук*')
         finally:

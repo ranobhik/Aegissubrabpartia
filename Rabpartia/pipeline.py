@@ -204,3 +204,48 @@ def render(source, dest, settings, tick, ass=None):
                 raise ValueError('Не удалось проверить дорожки результата.')
         publish(out, dest)
     return dest
+
+
+def mp4_copy(source, dest, mode, tick):
+    """Copy video unchanged. Never silently reduce PCM precision in lossless mode."""
+    with av.open(str(source)) as movie:
+        audio = movie.streams.audio[0].name
+    if audio == 'aac' or (mode == 'lossless' and audio in ('alac', 'mp3')):
+        encoding = ['-c:a', 'copy']
+    elif mode == 'aac':
+        encoding = ['-c:a', 'aac', '-b:a', '320k']
+    elif audio in ('pcm_s16le', 'pcm_s24le', 'pcm_s16be', 'pcm_s24be'):
+        encoding = ['-c:a', 'alac']
+    else:
+        # Let FFmpeg reject incompatible formats instead of transcoding with loss.
+        encoding = ['-c:a', 'copy']
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        out = Path(tmp) / 'result.mp4'
+        run('ffmpeg', ['-v', 'error', '-i', source, '-map', '0:V:0', '-map', '0:a:0',
+                       '-map_chapters', '0', '-c:v', 'copy', *encoding, '-movflags', '+faststart', out], tick)
+        tick(99)
+        with av.open(str(out)) as result:
+            if not result.streams.video or len(result.streams.audio) != 1:
+                raise ValueError('Не удалось проверить дорожки MP4.')
+        publish(out, dest)
+
+
+def assemble(source, dest, settings, tick):
+    mode = settings.get('mp4')
+    if not mode:
+        return render(source, dest, settings, tick)
+    mp4 = dest.with_suffix('.mp4')
+    if mp4.exists():
+        raise FileExistsError('Выберите другое имя: уже существует ' + str(mp4))
+    def stage(offset):
+        return lambda n: tick(-1 if n < 0 else offset + n // 2)
+    render(source, dest, settings, stage(0))
+    try:
+        tick(50)
+        mp4_copy(dest, mp4, mode, stage(50))
+    except InterruptedError:
+        raise InterruptedError(f'MP4 отменён. MKV сохранён: {dest}') from None
+    except Exception as exc:
+        raise RuntimeError(f'MKV сохранён: {dest}\nMP4 не создан. Проверьте совместимость кодеков с MP4. '
+                           f'Видео не перекодировалось.\n{exc}') from exc
+    return f'{dest}  +  {mp4.name}'
