@@ -138,6 +138,56 @@ class Core(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.plan([wav],None,c.Options('gif'))
 
+    def test_intro(self):
+        import pipeline as m
+        tick = lambda n: None
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            intro, main = root/'Заставка 1.mp4', root/'Серия.mkv'
+            for path, color, size, rate, hz, length in [(intro,'white','96x96',24,880,1),
+                                                       (main,'red','160x90',10,220,3)]:
+                m.run('ffmpeg', ['-f','lavfi','-i',f'color=c={color}:s={size}:r={rate}:d={length}',
+                                 '-f','lavfi','-i',f'sine=f={hz}:sample_rate=44100:d={length}',
+                                 '-c:v','libx264','-c:a','aac',path],tick)
+            dest = root/'Готово.mkv'
+            opts = dict(intro=intro, mp4='lossless')
+            m.assemble(main,dest,opts,tick)
+            for path in (dest,dest.with_suffix('.mp4')):
+                self.assertAlmostEqual(m.duration(path),4,delta=.1)
+                with av.open(str(path)) as movie:
+                    reader = FrameReader(movie)
+                    self.assertGreater(reader.at(400)[45,80].min(),200)
+                    self.assertLess(reader.at(600)[45,4].max(),30)
+                    self.assertEqual(reader.at(1300)[45,80].argmax(),0)
+                with av.open(str(path)) as movie:
+                    resample = av.AudioResampler(format='fltp',layout='mono',rate=48000)
+                    samples = np.concatenate([f.to_ndarray().ravel() for x in movie.decode(audio=0)
+                                              for f in resample.resample(x)])
+                    for pos,hz in [(12000,880),(60000,220)]:
+                        peak = np.abs(np.fft.rfft(samples[pos:pos+24000])).argmax()*2
+                        self.assertAlmostEqual(peak,hz,delta=2)
+            dub = root/'дубляж.wav'
+            m.run('ffmpeg',['-f','lavfi','-i','sine=f=440:sample_rate=48000:d=3',dub],tick)
+            doc = pysubs2.SSAFile()
+            doc.info.update(PlayResX='160',PlayResY='90')
+            doc.styles['Default'].fontsize = 24
+            doc.events.append(pysubs2.SSAEvent(start=0,end=800,text='TEST'))
+            burned = root/'прожиг.mkv'
+            m.assemble(main,burned,dict(intro=intro,audio=dub,delay=200,libass=True),tick,
+                       doc.to_string('ass').encode('utf-8-sig'))
+            with av.open(str(burned)) as movie:
+                self.assertTrue((FrameReader(movie).at(1400).min(axis=2)>160).any())
+            with av.open(str(burned)) as movie:
+                samples = np.concatenate([f.to_ndarray().ravel() for f in movie.decode(audio=0)])[::2]
+                self.assertEqual(np.count_nonzero(samples[49000:56000]),0)
+                self.assertEqual(np.abs(np.fft.rfft(samples[60000:84000])).argmax()*2,440)
+            with self.assertRaises(FileExistsError):
+                m.assemble(main,dest,opts,tick)
+            make_movie(root/'silent.mkv')
+            with self.assertRaisesRegex(ValueError,'звуковой дорожкой'):
+                m.assemble(main,root/'bad.mkv',dict(intro=root/'silent.mkv'),tick)
+            self.assertFalse((root/'bad.mkv').exists())
+
     def test_mp4_copy(self):
         from unittest.mock import patch
         import pipeline as m
@@ -246,6 +296,20 @@ class Core(unittest.TestCase):
             compact, _, _ = analyse(raw,0,tick,compact=True)
             self.assertEqual(compact.shape[1],55)
             np.testing.assert_allclose(scores[:,:55], compact, atol=1e-6)
+            intro = root/'Заставка.mkv'
+            m.run('ffmpeg', ['-i',raw,'-t','1','-map','0:v:0','-map','0:a:0','-c:v','libx264',
+                             '-c:a','pcm_s16le',intro],tick)
+            joined = root/'С заставкой.mkv'
+            opts = dict(mux=True,intro=intro,mp4='aac',lang='rus',name='Дубляж',audio=wav,
+                        delay=125,fonts=True,subs=True,chapters=True)
+            m.assemble(raw,joined,opts,tick)
+            with av.open(str(joined)) as movie:
+                self.assertEqual(len(movie.streams.audio),1)
+                self.assertEqual(len(movie.streams.subtitles),1)
+                sub = movie.streams.subtitles[0]
+                packet = next(pkt for pkt in movie.demux(sub) if pkt.pts is not None)
+                self.assertAlmostEqual(float(packet.pts*packet.time_base),1.1,delta=.04)
+            self.assertAlmostEqual(m.duration(joined.with_suffix('.mp4')),4.125,delta=.12)
             profile = dict(preset=m.ANIME,index=0)
             mp4 = m.render(raw, root/'Работа.mp4',profile,tick)
             for i,path in enumerate((raw, mp4)):
@@ -553,17 +617,25 @@ class Desktop(unittest.TestCase):
                 ui.history.redo()
                 ui.path = path.with_suffix('.ass')
                 ui.save()
-                s.make_mp4.setChecked(True)
+                self.assertTrue(s.make_mp4.isChecked())
+                self.assertEqual(s.format.currentText(), 'MKV')
+                intro = path.with_suffix('.mkv')
+                intro.touch()
+                s.intro.setText(str(intro))
+                self.assertEqual(s.final_options({})['intro'],intro.resolve())
                 s.mp4_audio.setCurrentIndex(1)
                 s.delay.setValue(123)
                 with patch('studio.QFileDialog.getSaveFileName', return_value=(str(path),'')):
                     s.save_project()
                 ui.new()
+                s.intro.clear()
+                self.assertNotIn('intro',s.final_options({}))
                 s.make_mp4.setChecked(False)
                 s.mp4_audio.setCurrentIndex(0)
                 s.delay.setValue(0)
                 s.open_project(path)
                 self.assertTrue(s.make_mp4.isChecked())
+                self.assertEqual(s.intro.text(),str(intro))
                 self.assertEqual(s.mp4_audio.currentIndex(),1)
                 self.assertEqual(s.delay.value(),123)
                 self.assertEqual(ui.lines[0].text,'*звук*')

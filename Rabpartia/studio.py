@@ -379,6 +379,22 @@ class Studio(QWidget):
         layout.addLayout(self.file_row(self.video, VIDEO))
         self.out = QLineEdit(placeholderText='Папка для готовых файлов')
         layout.addLayout(row(self.out, self.btn('Папка вывода…', lambda: folder(self, self.out))))
+        self.intro = QLineEdit(placeholderText='Необязательно · перетащите сюда видео со звуком')
+        self.intro.setReadOnly(True)
+        layout.addLayout(row('Заставка', self.intro,
+                             self.btn('Выбрать заставку…', lambda: pick(self, 'Видео (*.mkv *.mp4 *.mov *.webm *.avi *.m4v)', self.intro)),
+                             self.btn('Убрать', self.intro.clear)))
+        self.intro_note = QLabel('Сначала заставка со своим звуком, затем серия. При склейке видео будет '
+                                 'перекодировано в H.264, звук — стерео 48 кГц. Без файла озвучки останется '
+                                 'первая дорожка серии. При прожиге используется звук видео, а не отдельная озвучка.')
+        self.intro_note.setWordWrap(True)
+        self.intro_note.hide()
+        layout.addWidget(self.intro_note)
+        self.make_mp4 = check('После сборки MKV создать рядом MP4', True)
+        self.mp4_audio = combo(['Без потерь · WAV 16/24 бит → ALAC', 'Совместимость · AAC 320 кбит/с'])
+        self.mp4_audio.setEnabled(True)
+        self.make_mp4.toggled.connect(self.mp4_audio.setEnabled)
+        layout.addLayout(row(self.make_mp4, 'Звук MP4', self.mp4_audio, None))
         burn = QGroupBox('Прожиг  /  текст становится частью изображения')
         grid = QVBoxLayout(burn)
         self.sub = QLineEdit(placeholderText='ASS или SRT')
@@ -388,6 +404,7 @@ class Studio(QWidget):
         grid.addLayout(row(self.current, self.sub, self.btn('Выбрать субтитры…', self.pick_sub)))
         self.engine = combo(['HandBrake', 'FFmpeg · libass / x264 RF 18'])
         self.format = combo(['MP4', 'MKV'])
+        self.format.setCurrentIndex(1)
         self.fonts_dir = QLineEdit(placeholderText='Дополнительные шрифты TTF / OTF')
         self.font_button = self.btn('Шрифты…', lambda: folder(self, self.fonts_dir))
         grid.addLayout(row(self.engine, self.format, self.fonts_dir, self.font_button))
@@ -395,9 +412,10 @@ class Studio(QWidget):
         grid.addWidget(self.final_profile)
         self.engine.currentIndexChanged.connect(self.switch_engine)
         self.switch_engine(0)
-        grid.addLayout(row(None, self.btn('Прожечь субтитры…', self.burn, primary=True)))
+        self.burn_button = self.btn('Прожечь субтитры…', self.burn, primary=True)
+        grid.addLayout(row(None, self.burn_button))
         layout.addWidget(burn)
-        mux = QGroupBox('Сборка MKV  /  удалить исходное аудио и добавить новую основную дорожку без перекодирования видео')
+        mux = QGroupBox('Сборка MKV  /  замена звука без перекодирования видео, если нет заставки')
         grid = QVBoxLayout(mux)
         self.audio = QLineEdit(placeholderText='Сведённая озвучка WAV / FLAC / AAC / M4A / MP3')
         grid.addLayout(self.file_row(self.audio, AUDIO))
@@ -408,20 +426,29 @@ class Studio(QWidget):
         self.name = QLineEdit('Рабочая партия')
         self.lang = combo(['rus','eng','jpn','und'], True)
         self.delay = spin(-3600000, 3600000, 0, ' мс')
-        grid.addLayout(row('Название', self.name, 'Язык', self.lang, 'Сдвиг', self.delay))
+        grid.addLayout(row('Название', self.name, 'Язык', self.lang, 'Сдвиг озвучки', self.delay))
         self.keep = [check('Главы'), check('Вложения и шрифты'), check('Субтитры', False)]
-        self.make_mp4 = check('После сборки MKV создать рядом MP4', False)
-        self.mp4_audio = combo(['Без потерь · WAV 16/24 бит → ALAC', 'Совместимость · AAC 320 кбит/с'])
-        self.mp4_audio.setEnabled(False)
-        self.make_mp4.toggled.connect(self.mp4_audio.setEnabled)
-        grid.addLayout(row(self.make_mp4, 'Звук MP4', self.mp4_audio, None))
-        note = QLabel('MP4: видео без перекодирования и новая озвучка. Отдельные субтитры и шрифты остаются только в MKV.')
+        note = QLabel('MKV → MP4: видеодорожка готового MKV копируется без перекодирования. Отдельные субтитры и шрифты остаются только в MKV.')
         note.setObjectName('muted')
         note.setWordWrap(True)
         grid.addWidget(note)
         grid.addLayout(row('Оставить:', *self.keep, None, self.btn('Собрать MKV…', self.mux, primary=True)))
         layout.addWidget(mux)
+        self.intro.textChanged.connect(self.intro_changed)
         layout.addStretch()
+
+    def intro_changed(self, path):
+        enabled = bool(path)
+        self.intro_note.setVisible(enabled)
+        self.format.setVisible(not enabled)
+        self.burn_button.setText('Прожечь и собрать MKV с заставкой…' if enabled else 'Прожечь субтитры…')
+
+    def final_options(self, opts):
+        if self.intro.text():
+            opts['intro'] = existing(self.intro)
+        if self.make_mp4.isChecked():
+            opts['mp4'] = 'aac' if self.mp4_audio.currentIndex() else 'lossless'
+        return opts
 
     def build_tools(self):
         layout = self.page('04    Инструменты')
@@ -770,18 +797,25 @@ class Studio(QWidget):
             raise ValueError('Нет реплик для прожига.')
         validate_ass(doc)
         ass = doc.to_string('ass').encode('utf-8-sig')
-        dest = self.target(src, ' — прожиг', '.' + self.format.currentText().lower())
+        ext = '.mkv' if self.intro.text() else '.' + self.format.currentText().lower()
+        dest = self.target(src, ' — прожиг', ext)
         if dest:
             opts = (dict(libass=True, fonts_dir=self.fonts_dir.text()) if self.engine.currentIndex()
                     else self.final_profile.settings())
-            self.start('Прожиг субтитров', lambda tick: media.render(src, dest, opts, tick, ass))
+            if ext == '.mkv':
+                self.final_options(opts)
+                title = 'Прожиг с заставкой' if opts.get('intro') else 'Прожиг субтитров'
+                self.start(title, lambda tick: media.assemble(src, dest, opts, tick, ass))
+            else:
+                self.start('Прожиг субтитров', lambda tick: media.render(src, dest, opts, tick, ass))
 
     @guarded
     def mux(self):
-        src, audio = existing(self.video), existing(self.audio)
-        if self.diff is None:
+        src = existing(self.video)
+        audio = existing(self.audio) if self.audio.text() or not self.intro.text() else None
+        if audio and self.diff is None:
             raise ValueError(self.lengths.text() or 'Не удалось проверить длительность.')
-        if abs(self.diff) > 500 and QMessageBox.question(self,'Проверьте синхронизацию',
+        if audio and abs(self.diff) > 500 and QMessageBox.question(self,'Проверьте синхронизацию',
                 self.lengths.text() + '\nПродолжить?') != QMessageBox.StandardButton.Yes:
             return
         dest = self.target(src, ' [Рабочая партия]', '.mkv')
@@ -789,9 +823,10 @@ class Studio(QWidget):
             ch, fonts, subs = [box.isChecked() for box in self.keep]
             opts = dict(mux=True, audio=audio, name=self.name.text(), delay=self.delay.value(),
                         lang=self.lang.currentText(), chapters=ch, fonts=fonts, subs=subs)
-            if self.make_mp4.isChecked():
-                opts['mp4'] = 'aac' if self.mp4_audio.currentIndex() else 'lossless'
+            self.final_options(opts)
             title = 'Сборка MKV → MP4' if opts.get('mp4') else 'Сборка MKV'
+            if opts.get('intro'):
+                title += ' · с заставкой'
             self.start(title, lambda tick: media.assemble(src, dest, opts, tick))
 
     @guarded
@@ -959,6 +994,6 @@ class Studio(QWidget):
                 profile.height.setValue(c['PictureHeight'])
                 profile.size.setValue(opts['mb'])
                 profile.audio.setValue(opts['kbps'])
-        missing = [data[k] for k in ('raw','media','audio','proxy','video','sub') if data[k] and not Path(data[k]).is_file()]
+        missing = [data[k] for k in ('raw','media','audio','proxy','video','sub','intro') if data[k] and not Path(data[k]).is_file()]
         if missing:
             QMessageBox.warning(self, 'Файлы не найдены', '\n'.join(missing))
