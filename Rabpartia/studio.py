@@ -9,11 +9,12 @@ import av
 import pysubs2
 from PySide6.QtCore import QSaveFile, QIODevice, QThread, Qt, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
                                QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
+import converter
 import pipeline as media
 from sounds import analyse, CATEGORIES, detect
 from subtitles import clock, read
@@ -158,8 +159,8 @@ class Profile(QGroupBox):
             self.list.addItem(item['PresetName'], (str(path), i))
 
     @guarded
-    def load(self):
-        name = pick(self, 'HandBrake (*.json)')
+    def load(self, name=None):
+        name = name or pick(self, 'HandBrake (*.json)')
         if name:
             n = self.list.count()
             self.add(name)
@@ -302,6 +303,7 @@ class Studio(QWidget):
         self.build_prep()
         self.tabs.addTab(editor, '02    Работа с субтитрами')
         self.build_finish()
+        self.build_tools()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 2, 6, 2)
         layout.addWidget(self.tabs)
@@ -411,6 +413,134 @@ class Studio(QWidget):
         grid.addLayout(row('Оставить:', *self.keep, None, self.btn('Собрать MKV…', self.mux, primary=True)))
         layout.addWidget(mux)
         layout.addStretch()
+
+    def build_tools(self):
+        layout = self.page('04    Инструменты')
+        self.tool_files = QListWidget()
+        self.tool_files.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.tool_files.setMinimumHeight(120)
+        self.tool_count = QLabel('Файлов: 0')
+        layout.addLayout(row('Перетащите видео или аудио в окно', None, self.tool_count,
+                             self.btn('Добавить файлы…', self.choose_tools),
+                             self.btn('Убрать выбранные', self.remove_tools),
+                             self.btn('Очистить', lambda: self.remove_tools(True))))
+        layout.addWidget(self.tool_files, 1)
+        group = QGroupBox('FFmpeg   /   обработка очереди')
+        grid = QVBoxLayout(group)
+        self.operation = combo(converter.ACTIONS.values())
+        self.operation.setMinimumWidth(320)
+        self.track_no = spin(1, 128, 1)
+        self.sound_type = combo(converter.AUDIO_FORMATS)
+        self.mp3_rate = combo(['128', '160', '192', '256', '320'])
+        self.mp3_rate.setCurrentText('320')
+        self.copy_audio = check('Копировать звук без перекодирования', False)
+        self.crf = spin(0, 51, 22)
+        self.start_sec = QDoubleSpinBox()
+        self.start_sec.setRange(0, 36000)
+        self.start_sec.setSuffix(' с')
+        self.length_sec = QDoubleSpinBox()
+        self.length_sec.setRange(0, 36000)
+        self.length_sec.setValue(5)
+        self.length_sec.setSuffix(' с')
+        self.length_sec.setSpecialValueText('До конца')
+        self.image_type = combo(['PNG','JPG'])
+        self.gif_width = spin(100,1920,640,' px')
+        self.gif_fps = spin(1,50,15)
+        grid.addLayout(row('Действие', self.operation, None))
+        controls = QGridLayout()
+        self.tool_fields = {}
+        for label, field in [('Аудиодорожка №', self.track_no), ('Формат', self.sound_type),
+                             ('MP3 · кбит/с', self.mp3_rate), ('Качество CRF', self.crf),
+                             ('Начало', self.start_sec), ('Длина', self.length_sec),
+                             ('Кадры', self.image_type), ('Макс. ширина', self.gif_width), ('FPS', self.gif_fps)]:
+            self.tool_fields[field] = QLabel(label)
+        self.tool_controls = controls
+        grid.addLayout(controls)
+        grid.addWidget(self.copy_audio)
+        self.tool_note = QLabel()
+        self.tool_note.setObjectName('muted')
+        self.tool_note.setWordWrap(True)
+        grid.addWidget(self.tool_note)
+        layout.addWidget(group)
+        self.tools_folder = QLineEdit(placeholderText='Рядом с каждым исходником')
+        self.tools_folder.setClearButtonEnabled(True)
+        layout.addLayout(row('Папка вывода', self.tools_folder, self.btn('Обзор…', lambda: folder(self, self.tools_folder))))
+        layout.addLayout(row('При совпадении имён добавится номер. Исходники не изменяются.', None,
+                             self.btn('Запустить очередь', self.run_tools, primary=True)))
+        self.operation.currentIndexChanged.connect(self.tool_settings)
+        self.sound_type.currentIndexChanged.connect(self.tool_settings)
+        self.tool_settings()
+
+    def tool_settings(self):
+        action = list(converter.ACTIONS)[self.operation.currentIndex()]
+        fields = {'mp4': [self.track_no], 'mkv': [], 'mute': [],
+                  'audio': [self.track_no, self.sound_type], 'compress': [self.track_no, self.crf],
+                  'gif': [self.start_sec, self.length_sec, self.gif_width, self.gif_fps],
+                  'frames': [self.start_sec, self.length_sec, self.image_type]}[action]
+        if action == 'audio' and self.sound_type.currentText() == 'MP3':
+            fields.append(self.mp3_rate)
+        self.copy_audio.setVisible(action == 'mp4')
+        self.length_sec.setMinimum(.1 if action == 'gif' else 0)
+        self.length_sec.setSpecialValueText('' if action == 'gif' else 'До конца')
+        self.length_sec.setMaximum(60 if action == 'gif' else 36000)
+        for field, label in self.tool_fields.items():
+            for widget in (label, field):
+                self.tool_controls.removeWidget(widget)
+                widget.setVisible(field in fields)
+        for i, field in enumerate(fields):
+            self.tool_controls.addWidget(self.tool_fields[field], 0, i*2)
+            self.tool_controls.addWidget(field, 0, i*2+1)
+        self.tool_note.setText({
+            'mp4': 'Первый видеопоток и выбранный звук (AAC 320 кбит/с или копия при совместимости). Без отдельных субтитров.',
+            'mkv': 'Первый видеопоток и все аудиодорожки без перекодирования. Без вложений и отдельных субтитров.',
+            'mute': 'Только первый видеопоток, без перекодирования. Прожжённый текст останется на изображении.',
+            'audio': 'Номер дорожки считается от 1. MKA сохраняет исходный кодек; WAV — PCM 16 бит.',
+            'compress': 'Чем меньше CRF, тем выше качество и больше файл. Звук — AAC 160 кбит/с.',
+            'gif': 'Зацикленный GIF без звука, до 60 секунд. Время отсчитывается от начала видео.',
+            'frames': 'Каждый кадр — отдельный файл в новой папке. Длина 0 — до конца видео. Потребуется много места.',
+        }[action])
+
+    def choose_tools(self):
+        patterns = ' '.join('*'+ext for ext in converter.VIDEOS + converter.AUDIO)
+        names = QFileDialog.getOpenFileNames(self, 'Добавить в очередь', '', f'Видео и звук ({patterns})')[0]
+        self.add_tools([Path(n) for n in names])
+
+    def tool_paths(self):
+        return [Path(self.tool_files.item(i).text()) for i in range(self.tool_files.count())]
+
+    def add_tools(self, paths):
+        known = set(self.tool_paths())
+        if not known and paths and all(p.suffix.lower() in converter.AUDIO for p in paths):
+            self.operation.setCurrentIndex(list(converter.ACTIONS).index('audio'))
+        for path in paths:
+            path = path.resolve()
+            if path not in known:
+                self.tool_files.addItem(str(path))
+                known.add(path)
+        self.tool_count.setText(f'Файлов: {len(known)}')
+
+    def remove_tools(self, clear=False):
+        if clear:
+            self.tool_files.clear()
+        else:
+            for item in self.tool_files.selectedItems():
+                self.tool_files.takeItem(self.tool_files.row(item))
+        self.tool_count.setText(f'Файлов: {self.tool_files.count()}')
+
+    @guarded
+    def run_tools(self):
+        action = list(converter.ACTIONS)[self.operation.currentIndex()]
+        opts = converter.Options(action, audio=self.sound_type.currentText(), track=self.track_no.value(),
+                                 bitrate=int(self.mp3_rate.currentText()), quality=self.crf.value(),
+                                 start=self.start_sec.value(), length=self.length_sec.value(),
+                                 image=self.image_type.currentText().lower(), fps=self.gif_fps.value(),
+                                 width=self.gif_width.value(), copy_audio=self.copy_audio.isChecked())
+        directory = self.tools_folder.text().strip()
+        jobs = converter.plan(self.tool_paths(), Path(directory).resolve() if directory else None, opts)
+        if action == 'frames' and (not opts.length or opts.length > 60):
+            if QMessageBox.question(self, 'Извлечение кадров', 'Будет создано много файлов. Продолжить?') != QMessageBox.StandardButton.Yes:
+                return
+        self.start(f'{converter.ACTIONS[action]} · {len(jobs)}', lambda tick: converter.convert(jobs, opts, tick))
 
     def switch_engine(self, i):
         self.final_profile.setVisible(not i)
@@ -569,8 +699,8 @@ class Studio(QWidget):
             self.start('Сжатие MP4', lambda tick: media.render(src, dest, settings, tick), ready)
 
     @guarded
-    def queue(self):
-        names = QFileDialog.getOpenFileNames(self, 'Очередь · звук по пресету', '', 'Видео (*.mkv *.mp4)')[0]
+    def queue(self, names=None):
+        names = names or QFileDialog.getOpenFileNames(self, 'Очередь · звук по пресету', '', 'Видео (*.mkv *.mp4)')[0]
         if not names:
             return
         dest = QFileDialog.getExistingDirectory(self, 'Папка для рабочих копий')

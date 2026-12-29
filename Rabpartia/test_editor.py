@@ -32,6 +32,49 @@ def make_movie(path):
 
 
 class Core(unittest.TestCase):
+    def test_ffmpeg_tools(self):
+        import converter as c
+        import pipeline as m
+        def tick(n):
+            pass
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / 'Видео 1.mkv'
+            wav = root / 'Звук.wav'
+            src = root / 'Фильм & серия 1.mkv'
+            make_movie(video)
+            with wave.open(str(wav), 'wb') as f:
+                f.setparams((1,2,44100,0,'NONE','NONE'))
+                f.writeframes(bytes(44100*2*3))
+            m.run('ffmpeg',['-i',video,'-i',wav,'-c','copy',src],tick)
+            def process(opts, path=src):
+                return c.convert(c.plan([path],None,opts),opts,tick)
+            mp4 = process(c.Options('mp4'))
+            with av.open(str(mp4)) as file:
+                self.assertEqual(file.streams.audio[0].name,'aac')
+            converted = process(c.Options('mkv'),mp4)
+            self.assertNotEqual(converted,src)
+            with av.open(str(process(c.Options('mute')))) as file:
+                self.assertFalse(file.streams.audio)
+            self.assertTrue(process(c.Options('compress')).stat().st_size)
+            frames = process(c.Options('frames',length=.4,start=1))
+            self.assertEqual(len(list(frames.glob('*.png'))),4)
+            gif = process(c.Options('gif',length=1))
+            self.assertTrue(gif.read_bytes().startswith(b'GIF'))
+            for fmt in c.AUDIO_FORMATS:
+                with self.subTest(fmt=fmt):
+                    out = process(c.Options('audio',audio=fmt),wav if fmt=='MP3' else src)
+                    with av.open(str(out)) as file:
+                        self.assertEqual(len(file.streams.audio),1)
+                        self.assertFalse(file.streams.video)
+            opts = c.Options('audio',audio='MP3',bitrate=128)
+            jobs = c.plan([src,mp4],root,opts)
+            self.assertNotEqual(jobs[0][1],jobs[1][1])
+            c.convert(jobs,opts,tick)
+            self.assertTrue(all(p.exists() for _,p in jobs))
+            with self.assertRaises(ValueError):
+                c.plan([wav],None,c.Options('gif'))
+
     def test_mp4_copy(self):
         from unittest.mock import patch
         import pipeline as m
@@ -296,6 +339,53 @@ class Desktop(unittest.TestCase):
             ui.history.setClean()
             ui.close()
 
+    def test_dropped_files(self):
+        from main import Editor
+        from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+        from PySide6.QtGui import QDropEvent
+        from unittest.mock import patch
+        ui = Editor()
+        studio = ui.studio
+        def drop(*paths):
+            data = QMimeData()
+            data.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+            event = QDropEvent(QPointF(5,5),Qt.DropAction.CopyAction,data,
+                               Qt.MouseButton.LeftButton,Qt.KeyboardModifier.NoModifier)
+            ui.dropEvent(event)
+            self.assertTrue(event.isAccepted())
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                video, audio, sub = root/'Тест.MKV',root/'дубляж.wav',root/'реплики.srt'
+                video.touch()
+                audio.touch()
+                sub.write_text('1\\n00:00:01,000 --> 00:00:02,000\\nТекст\\n',encoding='utf8')
+                studio.tabs.setCurrentIndex(0)
+                with patch.object(studio,'set_raw') as load:
+                    drop(video)
+                    load.assert_called_once_with(video)
+                studio.tabs.setCurrentIndex(1)
+                self.assertFalse(ui.text.acceptDrops())
+                with patch.object(studio,'edit_video') as load:
+                    drop(video,sub)
+                    load.assert_called_once_with(video)
+                    self.assertEqual(ui.lines[0].text,'Текст')
+                studio.tabs.setCurrentIndex(2)
+                drop(sub,audio,video)
+                self.assertEqual([w.text() for w in (studio.sub,studio.audio,studio.video)],
+                                 list(map(str,[sub,audio,video])))
+                self.assertFalse(studio.current.isChecked())
+                studio.tabs.setCurrentIndex(3)
+                drop(audio)
+                drop(video,audio)
+                self.assertEqual(studio.tool_paths(),[audio,video])
+                self.assertIn('звук', studio.operation.currentText())
+                studio.remove_tools(True)
+                self.assertFalse(studio.tool_paths())
+        finally:
+            ui.history.setClean()
+            ui.close()
+
     def test_project_tabs(self):
         from main import Editor
         from studio import Review
@@ -303,7 +393,7 @@ class Desktop(unittest.TestCase):
         ui = Editor()
         s = ui.studio
         try:
-            self.assertEqual(s.tabs.count(),3)
+            self.assertEqual(s.tabs.count(),4)
             self.assertEqual(s.profile.settings()['index'],0)
             with tempfile.TemporaryDirectory() as folder:
                 path = Path(folder)/'test.rabpartia'

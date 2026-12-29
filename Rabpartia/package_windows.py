@@ -68,7 +68,7 @@ def build():
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--only-binary=:all:', '--no-compile',
                     '--target', str(runtime / 'Lib/site-packages'), '-r', str(HERE / 'requirements.txt')], check=True)
     engines()
-    for name in ('association.py', 'anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
+    for name in ('converter.py', 'association.py', 'anime.json', 'studio.py', 'pipeline.py', 'sounds.py', 'Start.cmd', 'main.py', 'theme.qss', 'logo.png', 'media.py', 'timeline.py', 'subtitles.py',
                  'presets.py', 'find_replace.py', 'README.md', 'requirements.txt'):
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)

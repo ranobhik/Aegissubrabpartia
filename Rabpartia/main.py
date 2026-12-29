@@ -6,6 +6,7 @@ from threading import Condition
 import time
 
 import av
+import converter
 import pysubs2
 from PySide6.QtCore import (QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRegularExpression, QSignalBlocker,
                             QThread, QTime, QTimer, Qt, QUrl, Signal)
@@ -255,6 +256,10 @@ class Editor(QMainWindow):
         self.seek_timer = QTimer(self, singleShot=True, interval=33)
         self.seek_timer.timeout.connect(self.flush_seek)
         self.make_ui()
+        # Let the main window handle Explorer URLs even over text fields and viewports.
+        for child in self.studio.findChildren(QWidget):
+            if child.acceptDrops():
+                child.setAcceptDrops(False)
         self.player.positionChanged.connect(self.on_position)
         self.player.durationChanged.connect(self.on_duration)
         self.player.playbackStateChanged.connect(self.play_state)
@@ -947,6 +952,7 @@ class Editor(QMainWindow):
         self.studio.tabs.setCurrentIndex(1)
         if path.suffix.lower() == '.srt':
             self.alert('Импорт SRT. Ctrl+S — сохранить в ASS, Ctrl+E — экспортировать SRT.')
+        return True
 
     def save(self, save_as=False):
         path = self.path
@@ -993,34 +999,84 @@ class Editor(QMainWindow):
 
     def dragEnterEvent(self, event):
         if any(u.isLocalFile() for u in event.mimeData().urls()):
-            event.acceptProposedAction()
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
 
     def dropEvent(self, event):
-        for url in event.mimeData().urls():
-            if url.isLocalFile():
-                self.open_path(Path(url.toLocalFile()))
-        event.acceptProposedAction()
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.open_paths(paths)
 
     def open_path(self, path):
-        if not path.is_file():
+        self.open_paths([path])
+
+    def open_paths(self, paths):
+        studio = self.studio
+        tab = studio.tabs.currentIndex()
+        paths = list(dict.fromkeys(p.resolve() for p in paths if p.is_file()))
+        if not paths:
+            self.alert('Перетащите файлы, а не папку.')
             return
-        ext = path.suffix.lower()
-        tab = self.studio.tabs.currentIndex()
-        if ext == '.rabpartia':
-            self.studio.open_project(path)
-        elif tab == 2 and ext in ('.wav','.aac','.mp3','.flac','.m4a'):
-            self.studio.audio.setText(str(path.resolve()))
-        elif tab == 2 and ext in ('.ass','.srt'):
-            self.studio.sub.setText(str(path.resolve()))
-            self.studio.current.setChecked(False)
-        elif tab == 2 and ext in ('.mp4','.mkv'):
-            self.studio.video.setText(str(path.resolve()))
-        elif ext in ('.ass', '.srt'):
-            self.open_subs(path)
-        elif ext == '.mks' or (tab == 0 and ext in ('.mkv','.mp4')):
-            self.studio.set_raw(path)
-        else:
-            self.studio.edit_video(path)
+        if any(p.suffix.lower() == '.rabpartia' for p in paths):
+            if len(paths) == 1:
+                studio.open_project(paths[0])
+            else:
+                self.alert('Открывайте проект отдельно от других файлов.')
+            return
+        if len(paths) == 1 and paths[0].suffix.lower() == '.mks':
+            studio.tabs.setCurrentIndex(0)
+            studio.set_raw(paths[0])
+            return
+        if tab == 3:
+            supported = [p for p in paths if p.suffix.lower() in converter.VIDEOS + converter.AUDIO]
+            studio.add_tools(supported)
+            if len(supported) != len(paths):
+                self.alert('В инструменты добавляются только видео и аудио.')
+            return
+        if tab == 0 and len(paths) > 1 and all(p.suffix.lower() in ('.mkv','.mp4') for p in paths):
+            studio.queue(paths)
+            return
+        if tab in (0, 2) and len(paths) == 1 and paths[0].suffix.lower() == '.json':
+            profile = studio.profile if tab == 0 else studio.final_profile
+            profile.load(str(paths[0]))
+            return
+        files = {}
+        for p in paths:
+            ext = p.suffix.lower()
+            if ext in ('.ass', '.srt'):
+                key = 'subs'
+            elif ext in converter.AUDIO:
+                key = 'audio' if tab == 2 else 'media'
+            elif ext in converter.VIDEOS or (tab == 0 and ext == '.mks'):
+                key = 'media'
+            else:
+                self.alert(f'Неподдерживаемый файл: {p.name}')
+                return
+            if key in files:
+                self.alert('Для этой вкладки выберите по одному файлу каждого типа.')
+                return
+            files[key] = p
+        if tab == 2:
+            for key, field in [('media', studio.video), ('audio', studio.audio), ('subs', studio.sub)]:
+                if key in files:
+                    field.setText(str(files[key]))
+            if 'subs' in files:
+                studio.current.setChecked(False)
+            if 'media' in files and not studio.out.text():
+                studio.out.setText(str(files['media'].parent))
+            return
+        if 'subs' in files and not self.open_subs(files['subs']):
+            return
+        if 'media' in files:
+            path = files['media']
+            if tab == 0 and path.suffix.lower() in converter.VIDEOS + ('.mks',):
+                studio.set_raw(path)
+                if 'subs' in files and path.suffix.lower() != '.mks':
+                    studio.edit_video(path)
+            else:
+                studio.edit_video(path)
 
     def closeEvent(self, event):
         if self.studio.job:
