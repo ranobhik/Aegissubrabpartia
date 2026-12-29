@@ -149,8 +149,12 @@ class Core(unittest.TestCase):
                 m.run('ffmpeg', ['-f','lavfi','-i',f'color=c={color}:s={size}:r={rate}:d={length}',
                                  '-f','lavfi','-i',f'sine=f={hz}:sample_rate=44100:d={length}',
                                  '-c:v','libx264','-c:a','aac',path],tick)
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                prepared = m._compatible_intro(main,intro,Path(work),tick)
+                self.assertNotEqual(prepared, intro)
+                self.assertEqual(m._video_spec(prepared), m._video_spec(main))
             dest = root/'Готово.mkv'
-            opts = dict(intro=intro, mp4='lossless')
+            opts = dict(intro=intro, mp4='lossless', intro_quality='18')
             m.assemble(main,dest,opts,tick)
             for path in (dest,dest.with_suffix('.mp4')):
                 self.assertAlmostEqual(m.duration(path),4,delta=.1)
@@ -187,6 +191,26 @@ class Core(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'звуковой дорожкой'):
                 m.assemble(main,root/'bad.mkv',dict(intro=root/'silent.mkv'),tick)
             self.assertFalse((root/'bad.mkv').exists())
+
+    def test_video_preservation(self):
+        from unittest.mock import patch
+        import pipeline as m
+        tick = lambda n: None
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, intro = root/'source.mkv', root/'intro.mkv'
+            make_movie(source)
+            m.run('ffmpeg',['-f','lavfi','-i','color=white:s=96x96:d=1','-f','lavfi','-i',
+                            'sine=d=1','-c:v','libx264','-c:a','pcm_s16le',intro],tick)
+            with self.assertRaises(ValueError):
+                m._verify_copy([intro],source,tick)
+            dest = root/'final.mkv'
+            with patch.object(m,'_compatible_intro',side_effect=ValueError('Несовместимо')), \
+                    self.assertRaisesRegex(ValueError,'Несовместимо'):
+                m.assemble(source,dest,dict(intro=intro,mp4='lossless',mux=True),tick)
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_suffix('.mp4').exists())
+            m._verify_copy([source],source,tick)
 
     def test_mp4_copy(self):
         from unittest.mock import patch
@@ -300,7 +324,7 @@ class Core(unittest.TestCase):
             m.run('ffmpeg', ['-i',raw,'-t','1','-map','0:v:0','-map','0:a:0','-c:v','libx264',
                              '-c:a','pcm_s16le',intro],tick)
             joined = root/'С заставкой.mkv'
-            opts = dict(mux=True,intro=intro,mp4='aac',lang='rus',name='Дубляж',audio=wav,
+            opts = dict(mux=True,intro=intro,intro_quality='14',mp4='aac',lang='rus',name='Дубляж',audio=wav,
                         delay=125,fonts=True,subs=True,chapters=True)
             m.assemble(raw,joined,opts,tick)
             with av.open(str(joined)) as movie:
@@ -310,6 +334,16 @@ class Core(unittest.TestCase):
                 packet = next(pkt for pkt in movie.demux(sub) if pkt.pts is not None)
                 self.assertAlmostEqual(float(packet.pts*packet.time_base),1.1,delta=.04)
             self.assertAlmostEqual(m.duration(joined.with_suffix('.mp4')),4.125,delta=.12)
+            import shutil
+            matching = root/'Совместимая.mkv'
+            shutil.copyfile(raw, matching)
+            opts.pop('intro_quality')
+            opts.update(intro=matching, mp4='lossless', delay=0)
+            strict = root/'Оригинал с заставкой.mkv'
+            m.assemble(raw,strict,opts,tick)
+            for result in (strict, strict.with_suffix('.mp4')):
+                m._verify_copy([matching, raw], result, tick, cut=3)
+                self.assertAlmostEqual(m.duration(result),6,delta=.1)
             profile = dict(preset=m.ANIME,index=0)
             mp4 = m.render(raw, root/'Работа.mp4',profile,tick)
             for i,path in enumerate((raw, mp4)):
@@ -623,6 +657,8 @@ class Desktop(unittest.TestCase):
                 intro.touch()
                 s.intro.setText(str(intro))
                 self.assertEqual(s.final_options({})['intro'],intro.resolve())
+                self.assertEqual(s.final_options(dict(mux=True))['intro_quality'],'copy')
+                s.intro_quality.setCurrentIndex(1)
                 s.mp4_audio.setCurrentIndex(1)
                 s.delay.setValue(123)
                 with patch('studio.QFileDialog.getSaveFileName', return_value=(str(path),'')):
@@ -636,6 +672,7 @@ class Desktop(unittest.TestCase):
                 s.open_project(path)
                 self.assertTrue(s.make_mp4.isChecked())
                 self.assertEqual(s.intro.text(),str(intro))
+                self.assertEqual(s.intro_quality.currentIndex(),0)
                 self.assertEqual(s.mp4_audio.currentIndex(),1)
                 self.assertEqual(s.delay.value(),123)
                 self.assertEqual(ui.lines[0].text,'*звук*')

@@ -245,11 +245,13 @@ def render(source, dest, settings, tick, ass=None):
         with open_local(out) as check:
             if not check.streams.video or (settings.get('mux') and len(check.streams.audio) != 1):
                 raise ValueError('Не удалось проверить дорожки результата.')
+        if settings.get('mux'):
+            _verify_copy([source], out, tick)
         publish(out, dest)
     return dest
 
 
-def mp4_copy(source, dest, mode, tick):
+def mp4_copy(source, dest, mode, tick, verify=False):
     """Copy video unchanged. Never silently reduce PCM precision in lossless mode."""
     with open_local(source) as movie:
         audio = movie.streams.audio[0].name if movie.streams.audio else None
@@ -273,6 +275,8 @@ def mp4_copy(source, dest, mode, tick):
         with open_local(out) as result:
             if not result.streams.video or len(result.streams.audio) != int(bool(audio)):
                 raise ValueError('Не удалось проверить дорожки MP4.')
+        if verify:
+            _verify_copy([source], out, tick)
         publish(out, dest)
 
 
@@ -307,6 +311,127 @@ def _intro_length(path, tick):
         return last - first
 
 
+def _video_spec(path):
+    with open_local(path) as movie:
+        v = _video(movie)
+        c = v.codec_context
+        first = next((p for p in movie.demux(v) if p.size), None)
+        if not first or not first.is_keyframe:
+            raise ValueError('Для склейки без потерь первый кадр должен быть ключевым: ' + path.name)
+        return (v.name, v.width, v.height, c.pix_fmt, v.sample_aspect_ratio or 1,
+                c.color_range, c.colorspace, c.color_primaries, c.color_trc,
+                v.guessed_rate or v.average_rate, c.extradata)
+
+
+def _compatible_intro(source, intro, work, tick):
+    # A single MP4 sample description must be valid for both clips. Resolution
+    # and codec alone are not enough: compare decoder configuration as well.
+    spec = _video_spec(source)
+    codec, w, h, pixels, sar, _, _, _, transfer, rate, headers = spec
+    if codec in ('h264', 'hevc', 'av1') and headers and rate:
+        if _video_spec(intro) == spec:
+            return intro
+        # Try adapting only the short clip for common square-pixel SDR AVC.
+        if (codec == 'h264' and pixels == 'yuv420p' and sar == 1 and transfer not in (16, 18)
+                and 1 <= rate <= 120 and 2 <= w <= 8192 and 2 <= h <= 8192 and not (w%2 or h%2)):
+            prepared = work/'intro.mkv'
+            vf = (f'fps={rate},scale={w}:{h}:force_original_aspect_ratio=decrease:'
+                  f'force_divisible_by=2:reset_sar=1,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p')
+            # x264 also stores the initial quantizer in PPS. Probe one frame
+            # per candidate before spending time encoding the entire clip.
+            base = ['-v','error','-i',intro,'-map','0:V:0','-map_metadata','-1',
+                    '-map_chapters','-1','-vf',vf,'-c:v','libx264']
+            for crf in ('14', '18', '23'):
+                probe = work / f'probe-{crf}.mkv'
+                run('ffmpeg', [*base, '-crf', crf, '-frames:v', '1', probe], tick)
+                if _video_spec(probe) == spec:
+                    run('ffmpeg', [*base, '-crf', crf, prepared], tick)
+                    if _video_spec(prepared) == spec:
+                        return prepared
+                    break
+    raise ValueError('Заставка несовместима с серией для копирования видео. '
+                     'Серия не перекодирована. Выберите другую заставку, уберите её '
+                     'или явно разрешите перекодирование в настройках склейки.')
+
+
+def _verify_copy(paths, output, tick, cut=None):
+    # Compare compressed packets, not decoded pictures or whole containers.
+    with open_local(output) as movie:
+        packets = (p for p in movie.demux(_video(movie)) if p.size)
+        for index, path in enumerate(paths):
+            with open_local(path) as original:
+                count = 0
+                for packet in original.demux(_video(original)):
+                    if not packet.size:
+                        continue
+                    if count % 512 == 0:
+                        tick(98)
+                    copied = next(packets, None)
+                    if copied is None or memoryview(packet) != memoryview(copied):
+                        raise ValueError('Видеопоток изменился при копировании. Файл не опубликован.')
+                    if index and not count and cut is not None:
+                        if copied.pts is None or abs(float(copied.pts * copied.time_base) - cut) > .05:
+                            raise ValueError('Стык видео и звука не совпадает. Проверьте тайминг заставки.')
+                    count += 1
+                if not count:
+                    raise ValueError('Пустая видеодорожка: ' + path.name)
+        if next(packets, None) is not None:
+            raise ValueError('В результате обнаружены лишние видеокадры.')
+
+
+def _extras(source, settings, shift):
+    if not any(settings[k] for k in ('subs', 'fonts', 'chapters')):
+        return []
+    args = ['--no-video', '--no-audio', '--sync', f'-1:{shift}', '--chapter-sync', shift]
+    for key, flag in [('subs','--no-subtitles'), ('fonts','--no-attachments'), ('chapters','--no-chapters')]:
+        if not settings[key]:
+            args.append(flag)
+    return [*args, source]
+
+
+def _dub_delay(ms):
+    if ms > 0:
+        return f',adelay={ms}:all=1'
+    if ms < 0:
+        return f',atrim=start_sample={-ms*48},asetpts=PTS-STARTPTS'
+    return ''
+
+
+def _copy_join(source, intro, dest, settings, work, seconds, tick):
+    clip = _compatible_intro(source, intro, work, tick)
+    if clip != intro:
+        with open_local(clip) as movie:
+            seconds = movie.duration / av.time_base
+    samples = round(seconds * 48000)
+    sound = 'aresample=48000:first_pts=0,aformat=channel_layouts=stereo'
+    dub = settings.get('audio')
+    delay = _dub_delay(settings['delay']) if dub else ''
+    track = work/'audio.mka'
+    graph = (f'[0:a:0]{sound},apad=whole_len={samples},atrim=end_sample={samples},asetpts=PTS-STARTPTS[a];'
+             f'[1:a:0]{sound}{delay}[b];[a][b]concat=n=2:v=0:a=1[out]')
+    run('ffmpeg', ['-v','error','-i',intro,'-i',dub or source,'-filter_complex',graph,
+                   '-map','[out]','-map_chapters','-1','-map_metadata','-1','-c:a','pcm_s24le',track],
+        lambda n: tick(max(n,0)//4), progress_seconds=seconds + duration(source))
+    def video_id(path):
+        info = identify(path, lambda n: tick(25))
+        return next(t['id'] for t in info['tracks'] if t['type'] == 'video')
+    first, second = video_id(clip), video_id(source)
+    only = ['--no-audio','--no-subtitles','--no-chapters','--no-attachments','--no-global-tags','--video-tracks']
+    out = work/'result.mkv'
+    args = ['-o',out,'--append-mode','track','--append-to',f'1:{second}:0:{first}',
+            *only,first,clip,'+',*only,second,source,
+            '--language','0:'+settings['lang'],'--track-name','0:'+settings['name'],track,
+            *_extras(source, settings, round(seconds*1000))]
+    run('mkvmerge', args, lambda n: tick(25 + max(n,0)*70//100))
+    with open_local(out) as movie:
+        if len(movie.streams.audio) != 1 or len(movie.streams.video) != 1:
+            raise ValueError('Не удалось проверить дорожки после склейки.')
+    _verify_copy([clip, source], out, tick, seconds)
+    tick(99)
+    publish(out, dest)
+    return dest
+
+
 def _join_intro(source, dest, settings, tick, ass):
     intro = Path(settings['intro'])
     if intro.samefile(source):
@@ -314,6 +439,11 @@ def _join_intro(source, dest, settings, tick, ass):
     seconds = _intro_length(intro, tick)
     with TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
+        quality = settings.get('intro_quality', 'copy')
+        if not ass and quality == 'copy':
+            return _copy_join(source, intro, dest, settings, work, seconds, tick)
+        if quality not in ('copy', '14', '18'):
+            raise ValueError('Неизвестный режим склейки.')
         main = source
         if ass and not settings.get('libass'):
             # HandBrake owns its preset and subtitle renderer. Keep the temporary
@@ -341,11 +471,7 @@ def _join_intro(source, dest, settings, tick, ass):
         if settings.get('audio'):
             args += ['-i', settings['audio']]
             audio = '2:a:0'
-            ms = settings['delay']
-            if ms > 0:
-                delay = f',adelay={ms}:all=1'
-            elif ms < 0:
-                delay = f',atrim=start_sample={-ms*48},asetpts=PTS-STARTPTS'
+            delay = _dub_delay(settings['delay'])
         subtitles = ''
         if ass and settings.get('libass'):
             (work/'captions.ass').write_bytes(ass)
@@ -364,7 +490,7 @@ def _join_intro(source, dest, settings, tick, ass):
         joined = work/'joined.mkv'
         args += ['-filter_complex', graph, '-map', '[v]', '-map', '[a]', '-map_chapters', '-1',
                  '-map_metadata', '-1', '-fps_mode', 'vfr', '-enc_time_base:v', 'filter',
-                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'pcm_s24le', joined]
+                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14' if quality == '14' else '18', '-c:a', 'pcm_s24le', joined]
         offset = 50 if main != source else 0
         run('ffmpeg', args, lambda n: tick(offset + max(n,0)*(94-offset)//100), work,
             progress_seconds=cut + duration(main))
@@ -375,12 +501,7 @@ def _join_intro(source, dest, settings, tick, ass):
             # soundtrack or intro metadata is allowed to leak into the result.
             result = work/'result.mkv'
             args = ['-o', result, '--language', '1:' + settings['lang'], '--track-name', '1:' + settings['name'], joined]
-            if any(settings[k] for k in ('subs','fonts','chapters')):
-                args += ['--no-video', '--no-audio', '--sync', f'-1:{shift}', '--chapter-sync', shift]
-                for key, flag in [('subs','--no-subtitles'), ('fonts','--no-attachments'), ('chapters','--no-chapters')]:
-                    if not settings[key]:
-                        args.append(flag)
-                args.append(source)
+            args.extend(_extras(source, settings, shift))
             run('mkvmerge', args, lambda n: tick(94 + max(0,n)//20))
         with open_local(result) as movie:
             if not movie.streams.video or len(movie.streams.audio) != 1 or duration(result) <= cut:
@@ -409,7 +530,8 @@ def assemble(source, dest, settings, tick, ass=None):
     build(stage(0))
     try:
         tick(50)
-        mp4_copy(dest, mp4, mode, stage(50))
+        strict = not ass and settings.get('intro_quality', 'copy') == 'copy'
+        mp4_copy(dest, mp4, mode, stage(50), verify=strict)
     except InterruptedError:
         raise InterruptedError(f'MP4 отменён. MKV сохранён: {dest}') from None
     except Exception as exc:
