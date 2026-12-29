@@ -359,7 +359,7 @@ class Desktop(unittest.TestCase):
                 video, audio, sub = root/'Тест.MKV',root/'дубляж.wav',root/'реплики.srt'
                 video.touch()
                 audio.touch()
-                sub.write_text('1\\n00:00:01,000 --> 00:00:02,000\\nТекст\\n',encoding='utf8')
+                sub.write_text('1\n00:00:01,000 --> 00:00:02,000\nТекст\n',encoding='utf8')
                 studio.tabs.setCurrentIndex(0)
                 with patch.object(studio,'set_raw') as load:
                     drop(video)

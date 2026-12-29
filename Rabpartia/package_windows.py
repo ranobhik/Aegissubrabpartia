@@ -73,8 +73,14 @@ def build():
         shutil.copy2(HERE / name, DEST)
     shutil.copy2(HERE.parent / 'LICENCE', DEST)
     # Run tests against the copies and isolated interpreter, not the build machine.
-    subprocess.run([str(runtime / 'python.exe'), '-B', str(HERE / 'test_editor.py')],
-                   cwd=DEST, check=True, timeout=240)
+    tests = subprocess.run([str(runtime / 'python.exe'), '-X', 'utf8', '-B', str(HERE / 'test_editor.py')],
+                           cwd=DEST, capture_output=True, encoding='utf-8', errors='replace', timeout=240)
+    sys.stdout.reconfigure(encoding='utf-8')
+    print(tests.stdout, tests.stderr)
+    if tests.returncode:
+        detail = tests.stderr[-3000:].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+        print('::error::' + detail)
+        tests.check_returncode()
     archive = shutil.make_archive(str(DEST.parent / 'Rabpartia-Windows-x64'), 'zip',
                                   root_dir=DEST.parent, base_dir=DEST.name)
     print(archive)
