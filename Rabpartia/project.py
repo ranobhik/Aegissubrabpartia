@@ -4,7 +4,7 @@ from pathlib import Path
 
 from subtitles import MAX_MS
 
-FIELDS = ('raw', 'video', 'out', 'proxy', 'audio', 'name', 'sub', 'fonts_dir')
+FIELDS = ('raw', 'video', 'out', 'proxy', 'audio', 'name', 'sub', 'fonts_dir', 'intro')
 
 
 def read_json(path):
@@ -33,6 +33,7 @@ def load_project(path):
     data = read_json(path)
     _require(isinstance(data, dict), 'version')
     _number(data.get('version'), 'version', 1, 1)
+    data.setdefault('intro', '')
     for key in (*FIELDS, 'media', 'subtitles', 'language'):
         _text(data.get(key), key)
     if data['subtitles']:

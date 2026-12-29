@@ -1048,6 +1048,12 @@ class Editor(QMainWindow):
         if paths:
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
+            studio = self.studio
+            if (studio.tabs.currentIndex() == 2 and len(paths) == 1
+                    and studio.intro.rect().contains(studio.intro.mapFrom(self, event.position().toPoint()))
+                    and paths[0].is_file() and paths[0].suffix.lower() in converter.VIDEOS):
+                studio.intro.setText(str(paths[0].resolve()))
+                return
             self.open_paths(paths)
 
     def open_path(self, path):
