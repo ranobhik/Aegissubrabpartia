@@ -43,8 +43,10 @@ def executable(name):
     return str(path)
 
 
-def run(tool, args, tick, cwd=None):
+def run(tool, args, tick, cwd=None, progress_seconds=0):
     # Log to a temporary file: HandBrake emits carriage returns, mkvmerge -J JSON.
+    if progress_seconds:
+        args = ['-progress', 'pipe:1', '-nostats', *args]
     cmd = [executable(tool), *map(str, args)]
     with TemporaryDirectory() as logs, (Path(logs) / 'out').open('w+b') as log, TemporaryFile() as err:
         with subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=err,
@@ -55,12 +57,18 @@ def run(tool, args, tick, cwd=None):
                         proc.wait(.35)
                     except subprocess.TimeoutExpired:
                         percent = -1
-                        if tool != 'ffmpeg':
+                        if tool != 'ffmpeg' or progress_seconds:
                             with open(log.name, 'rb') as reader:
                                 reader.seek(max(0, os.fstat(log.fileno()).st_size - 1500))
-                                hits = re.findall(rb'(\d+(?:\.\d+)?)\s*%', reader.read())
-                            if hits:
-                                percent = min(99, int(float(hits[-1])))
+                                tail = reader.read()
+                            if progress_seconds:
+                                hits = re.findall(rb'out_time_us=(\d+)', tail)
+                                if hits:
+                                    percent = min(99, int(int(hits[-1]) / (progress_seconds * 10000)))
+                            else:
+                                hits = re.findall(rb'(\d+(?:\.\d+)?)\s*%', tail)
+                                if hits:
+                                    percent = min(99, int(float(hits[-1])))
                         tick(percent)
             finally:
                 if proc.poll() is None:
