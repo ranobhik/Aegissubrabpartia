@@ -1,11 +1,13 @@
 """Rabpartia — a portable subtitle timing workspace."""
 from dataclasses import replace
 from pathlib import Path
+from hashlib import blake2s
+from uuid import uuid4
 import sys
 from threading import Condition
 import time
 
-import av
+from media import open_local
 import converter
 import pysubs2
 from PySide6.QtCore import (QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QRegularExpression, QSignalBlocker,
@@ -68,7 +70,7 @@ class VideoJob(QThread):
 
     def run(self):
         try:
-            with av.open(str(self.path)) as media:
+            with open_local(self.path) as media:
                 if not media.streams.video:
                     return  # audio-only recording
                 reader = FrameReader(media)
@@ -243,6 +245,7 @@ class Editor(QMainWindow):
         self.history = QUndoStack(self)
         self.history.setUndoLimit(500)
         self.history.cleanChanged.connect(self.title)
+        self.history.indexChanged.connect(self.backup_changed)
         self.player = QMediaPlayer(self)
         self.output = QAudioOutput(self)
         self.player.setAudioOutput(self.output)
@@ -529,6 +532,8 @@ class Editor(QMainWindow):
         if value and not self.player.isPlaying() and self.wave.position:
             self.player.setPosition(min(value - 1, self.wave.position))
         self.wave.duration = max(value, 10 * len(self.wave.peaks) if self.wave.peaks is not None else 0)
+        if value and not self.player.isPlaying() and self.wave.position > self.wave.offset + self.wave.span():
+            self.wave.reveal(self.wave.position)
         self.wave.scroll(self.wave.offset)
         self.refresh_preview()
 
@@ -578,8 +583,8 @@ class Editor(QMainWindow):
         if self.video_job and time.monotonic() - self.last_live_frame > .35:
             # Fallback when a Windows video surface cannot supply CPU images.
             self.video_job.request(ms)
-        self.wave.position = ms
-        self.wave.reveal(ms)
+        self.wave.position = min(ms, MAX_MS)
+        self.wave.reveal(self.wave.position)
         self.refresh_preview()
 
     def play_state(self, state):
@@ -636,6 +641,7 @@ class Editor(QMainWindow):
         self.stop_jobs()
         self.wave.cancel()
         self.wave.peaks = self.wave.cached = None
+        self.wave.duration = 0
         self.player.stop()
         self.preview.image = QImage()
         self.preview.name = path.name
@@ -644,7 +650,7 @@ class Editor(QMainWindow):
         self.video_job = VideoJob(path, self)
         self.jobs.append(self.video_job)
         self.video_job.ready.connect(self.still_frame)
-        self.video_job.failed.connect(self.alert)
+        self.video_job.failed.connect(self.video_failed)
         self.video_job.finished.connect(self.job_finished)
         self.video_job.start()
         self.player.setSource(QUrl.fromLocalFile(str(path.resolve())))
@@ -657,6 +663,10 @@ class Editor(QMainWindow):
         job.result.connect(self.audio_ready)
         job.finished.connect(self.job_finished)
         job.start()
+
+    def video_failed(self, error):
+        if self.sender() is self.video_job:
+            self.alert(error)
 
     def job_finished(self):
         job = self.sender()
@@ -688,6 +698,8 @@ class Editor(QMainWindow):
         self.refresh_styles()
         self.actor_list_dirty = True
         self.history.clear()
+        self.backup_pending = False
+        self.untitled_id = uuid4().hex[:12]
         self.updating = False
         self.title()
         self.choose_row(0 if self.lines else -1)
@@ -749,7 +761,13 @@ class Editor(QMainWindow):
             self.model.dataChanged.emit(self.model.index(0, 0), self.model.index(len(self.lines) - 1, 6))
         else:
             self.model.dataChanged.emit(self.model.index(row, 0), self.model.index(row, 6))
-        self.choose_row(min(target, len(self.lines) - 1), False, preserve)
+        if preserve in ('text', 'name') and row == self.row:
+            # The editing widget already holds the new value. Do not cancel a
+            # pending timeline selection or rewrite other controls per keystroke.
+            self.updating = False
+            self.refresh_preview()
+        else:
+            self.choose_row(min(target, len(self.lines) - 1), False, preserve)
 
     def mark_sort(self, indicator):
         self.sort_indicator = indicator
@@ -954,6 +972,18 @@ class Editor(QMainWindow):
             self.alert('Импорт SRT. Ctrl+S — сохранить в ASS, Ctrl+E — экспортировать SRT.')
         return True
 
+    def output_path(self, filename, extension):
+        if filename.lower().endswith(extension):
+            return Path(filename)
+        # The native dialog only checked the literal name, not the appended suffix.
+        dest = Path(filename + extension)
+        if dest.exists() and QMessageBox.question(
+                self, 'Заменить файл?', f'Файл уже существует: {dest}\nЗаменить его?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return None
+        return dest
+
     def save(self, save_as=False):
         path = self.path
         if save_as or not path or path.suffix.lower() != '.ass':
@@ -962,7 +992,9 @@ class Editor(QMainWindow):
                                                    'Advanced SubStation Alpha (*.ass)')
             if not name:
                 return False
-            path = Path(name if name.lower().endswith('.ass') else name + '.ass')
+            path = self.output_path(name, '.ass')
+            if not path:
+                return False
         if not self.save_to(path):
             return False
         self.path = path
@@ -975,7 +1007,9 @@ class Editor(QMainWindow):
                                                str(self.path.with_suffix('.srt')) if self.path else 'Реплики.srt',
                                                'SubRip (*.srt)')
         if name:
-            self.save_to(Path(name if name.lower().endswith('.srt') else name + '.srt'))
+            path = self.output_path(name, '.srt')
+            if path:
+                self.save_to(path)
 
     def save_to(self, path):
         try:
@@ -986,14 +1020,21 @@ class Editor(QMainWindow):
         self.alert('Сохранено: ' + str(path))
         return True
 
+    def backup_changed(self, _):
+        self.backup_pending = True
+
     def backup(self):
-        if self.history.isClean() or not self.lines:
+        if self.history.isClean() or not self.lines or not self.backup_pending:
             return
         try:
             data = HERE / 'data'
             data.mkdir(exist_ok=True)
             name = self.path.stem if self.path else 'Новые субтитры'
-            write(self.model.doc, data / (name + '.autosave.ass'))
+            key = self.untitled_id
+            if self.path:
+                key = blake2s(str(self.path.absolute()).encode('utf8'), digest_size=6).hexdigest()
+            write(self.model.doc, data / f'{name[:90]}.{key}.autosave.ass')
+            self.backup_pending = False
         except Exception as exc:
             self.alert('Ошибка резервного копирования: ' + str(exc))
 
@@ -1086,6 +1127,12 @@ class Editor(QMainWindow):
         if not self.confirm_loss():
             event.ignore()
             return
+        self.studio.probe_timer.stop()
+        if self.studio.probe:
+            if not self.studio.probe.wait(1500):
+                event.ignore()
+                self.alert('Ещё проверяется длительность. Повторите закрытие через несколько секунд.')
+                return
         self.player.stop()
         self.stop_jobs()
         for job in self.jobs:

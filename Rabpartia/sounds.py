@@ -1,8 +1,10 @@
 """Local YAMNet inference and timestamp refinement, independent of Qt."""
+from bisect import bisect_right
 from collections import Counter
 from itertools import chain
 
 import av
+from media import open_local
 import numpy as np
 
 from pipeline import TOOLS
@@ -17,10 +19,11 @@ CATEGORIES = {
     'свист': [35], 'храп': [38],
 }
 FAMILY = {'визг':'крик', 'хихиканье':'смех', 'усмешка':'смех', 'смешок':'смех', 'всхлип':'плач'}
+REVIEW_COLUMNS = 1 + max(max(labels) for labels in CATEGORIES.values())
 HOP, WINDOW = 7680, 15600
 
 
-def analyse(path, track, tick, model=TOOLS / 'yamnet.onnx'):
+def analyse(path, track, tick, model=TOOLS / 'yamnet.onnx', *, compact=False):
     import onnxruntime as ort
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
@@ -37,11 +40,12 @@ def analyse(path, track, tick, model=TOOLS / 'yamnet.onnx'):
             return
         samples = np.pad(buf[:n], (0, (count-1)*HOP + WINDOW - n))
         scores, = session.run(['output_0'], {'waveform': samples})
-        rows.append(scores[:count])
+        # Interactive review only needs the listed human sounds and speech.
+        rows.append(scores[:count, :REVIEW_COLUMNS].copy() if compact else scores[:count])
         energy = samples[:count*HOP].reshape(-1, 320)
         levels.append(np.sqrt((energy**2).mean(axis=1)))
 
-    with av.open(str(path)) as media:
+    with open_local(path) as media:
         stream = media.streams.audio[track]
         origin = (media.start_time or 0) / av.time_base
         resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
@@ -70,6 +74,7 @@ def analyse(path, track, tick, model=TOOLS / 'yamnet.onnx'):
         infer(used, True)
     if not rows:
         raise ValueError('Нет звука для анализа.')
+    tick(99)
     return np.concatenate(rows), np.concatenate(levels), (base + used) // 16
 
 
@@ -98,6 +103,18 @@ def detect(analysis, enabled, threshold, minimum, intervals, exclude, speech_lim
             merged[-1][1] = max(merged[-1][1], b)
         else:
             merged.append([a, b])
+    # Integral of the union of dialogue intervals. Two binary searches per hit
+    # instead of scanning every line for each candidate.
+    starts = []
+    prefix = [0]
+    for a, b in merged:
+        starts.append(a)
+        prefix.append(prefix[-1] + b - a)
+
+    def covered(ms):
+        i = bisect_right(starts, ms)
+        return prefix[i] - max(0, merged[i-1][1] - ms) if i else 0
+
     events = []
     for _, first, last, counts, score in groups:
         # 20 ms windows, bridge gaps up to 60 ms around the loudest point.
@@ -117,7 +134,7 @@ def detect(analysis, enabled, threshold, minimum, intervals, exclude, speech_lim
         if end <= start:
             continue
         if exclude < 100:
-            overlap = sum(max(0, min(y, end) - max(x, start)) for x, y in merged if x < end and y > start)
+            overlap = covered(end) - covered(start)
             if overlap * 100 >= max(1, exclude) * (end-start):
                 continue
         events.append((start, end, counts.most_common(1)[0][0], score))

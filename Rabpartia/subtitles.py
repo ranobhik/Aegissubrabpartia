@@ -2,6 +2,7 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from itertools import groupby
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,8 @@ def snap(ms):
 
 def read(path):
     path = Path(path)
+    if path.suffix.lower() not in ('.srt', '.ass'):
+        raise ValueError('Поддерживаются файлы .ass и .srt')
     data = path.read_bytes()
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
         text = data.decode('utf-16')
@@ -34,8 +37,6 @@ def read(path):
         except UnicodeDecodeError:
             text = data.decode('cp1251')
     fmt = path.suffix[1:].lower()
-    if fmt not in ('srt', 'ass'):
-        raise ValueError('Поддерживаются файлы .ass и .srt')
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     doc = pysubs2.SSAFile.from_string(text, format_=fmt, keep_unknown_html_tags=True)
     if not doc.events and (fmt != 'ass' or '[Events]' not in text):
@@ -46,6 +47,10 @@ def read(path):
             raise ValueError('Не все строки ASS удалось прочитать.')
     if any(e.start < 0 or e.end > MAX_MS or e.start > e.end for e in doc.events):
         raise ValueError('Проверьте границы реплик. Допустимый диапазон: 0–9:59:59.990.')
+    for style in doc.styles.values():
+        sizes = (style.fontsize, style.outline, style.shadow, style.marginl, style.marginr, style.marginv)
+        if not all(abs(x) < 1_000_000 and math.isfinite(x) for x in sizes):
+            raise ValueError('Недопустимые размеры в стиле ASS.')
     return doc
 
 
@@ -56,11 +61,7 @@ def write(doc, path):
     if fmt not in ('ass', 'srt'):
         raise ValueError('Выберите расширение .ass или .srt')
     if fmt == 'ass':
-        for row, e in enumerate(doc.events, 1):
-            if ',' in e.name or '\n' in e.name:
-                raise ValueError(f'Проверьте имя актёра в строке {row}.')
-            if e.start < e.end and (e.start + 5) // 10 == (e.end + 5) // 10:
-                raise ValueError(f'Строка {row} слишком короткая для ASS (шаг 10 мс).')
+        validate_ass(doc)
     contents = doc.to_string(fmt).encode('utf-8-sig')
     tmp = NamedTemporaryFile(dir=path.parent, delete=False)
     try:
@@ -69,6 +70,16 @@ def write(doc, path):
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def validate_ass(doc):
+    for row, e in enumerate(doc.events, 1):
+        if any(c in e.name for c in ',\r\n'):
+            raise ValueError(f'Проверьте имя актёра в строке {row}.')
+        if not 0 <= e.start <= e.end <= MAX_MS:
+            raise ValueError(f'Проверьте границы строки {row}.')
+        if e.start < e.end and (e.start + 5) // 10 == (e.end + 5) // 10:
+            raise ValueError(f'Строка {row} слишком короткая для ASS (шаг 10 мс).')
 
 
 def split_line(line, ms, cursor):
@@ -88,6 +99,8 @@ def split_line(line, ms, cursor):
 
 class TimeIndex:
     """Keep original ASS row order. Only search the visible time interval."""
+    BLOCK = 32
+
     def __init__(self, lines):
         self.lines = lines
         self.rows = sorted(range(len(lines)), key=lambda i: lines[i].start)
@@ -106,11 +119,36 @@ class TimeIndex:
             if last == -1 or e.end > lines[last].end:
                 last = row
         self.duration = self.ends[-1] if self.ends else 0
+        # Prefix maxima give a tight range in ordinary dialogue. For long overlays
+        # also index maxima of 32-row blocks to skip entire expired subtrees.
+        width = self.BLOCK
+        self.levels = []
+        if len(lines) > width:
+            maxima = [max(lines[i].end for i in self.rows[a:a+width])
+                      for a in range(0, len(lines), width)]
+            self.levels.append(maxima)
+            while len(maxima) > 1:
+                maxima = [max(maxima[i:i+2]) for i in range(0, len(maxima), 2)]
+                self.levels.append(maxima)
 
     def between(self, start, end):
         a = bisect_right(self.ends, start)
         b = bisect_left(self.starts, end)
-        return [i for i in self.rows[a:b] if self.lines[i].end > start]
+        if b - a <= self.BLOCK * 2:
+            return [i for i in self.rows[a:b] if self.lines[i].end > start]
+        result = []
+        stack = [(len(self.levels)-1, 0)]
+        while stack:
+            level, node = stack.pop()
+            width = self.BLOCK << level
+            lo = node * width
+            if lo >= b or lo + width <= a or self.levels[level][node] <= start:
+                continue
+            if level:
+                stack.extend(((level-1, node*2+1), (level-1, node*2)))
+            else:
+                result.extend(i for i in self.rows[max(lo,a):min(lo+width,b)] if self.lines[i].end > start)
+        return result
 
     def caption(self, ms):
         rows = sorted(self.between(ms, ms + 1), key=lambda i: self.lines[i].layer)
