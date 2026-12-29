@@ -384,9 +384,14 @@ class Studio(QWidget):
         layout.addLayout(row('Заставка', self.intro,
                              self.btn('Выбрать заставку…', lambda: pick(self, 'Видео (*.mkv *.mp4 *.mov *.webm *.avi *.m4v)', self.intro)),
                              self.btn('Убрать', self.intro.clear)))
-        self.intro_note = QLabel('Сначала заставка со своим звуком, затем серия. При склейке видео будет '
-                                 'перекодировано в H.264, звук — стерео 48 кГц. Без файла озвучки останется '
-                                 'первая дорожка серии. При прожиге используется звук видео, а не отдельная озвучка.')
+        self.intro_quality = combo(['Сборка MKV · сохранить видео серии без перекодирования',
+                                    'Сборка MKV · перекодировать в H.264, CRF 14 (высокое качество)',
+                                    'Сборка MKV · перекодировать в H.264, CRF 18 (стандарт)'])
+        self.intro_quality.hide()
+        layout.addWidget(self.intro_quality)
+        self.intro_note = QLabel('При несовместимости заставки сборка без потерь остановится. '
+                                 'Звук склейки — стерео 48 кГц, без озвучки используется первая дорожка серии. '
+                                 'Прожиг всегда меняет изображение и использует звук видео.')
         self.intro_note.setWordWrap(True)
         self.intro_note.hide()
         layout.addWidget(self.intro_note)
@@ -415,7 +420,7 @@ class Studio(QWidget):
         self.burn_button = self.btn('Прожечь субтитры…', self.burn, primary=True)
         grid.addLayout(row(None, self.burn_button))
         layout.addWidget(burn)
-        mux = QGroupBox('Сборка MKV  /  замена звука без перекодирования видео, если нет заставки')
+        mux = QGroupBox('Сборка MKV  /  замена звука и сохранение исходного видео по умолчанию')
         grid = QVBoxLayout(mux)
         self.audio = QLineEdit(placeholderText='Сведённая озвучка WAV / FLAC / AAC / M4A / MP3')
         grid.addLayout(self.file_row(self.audio, AUDIO))
@@ -440,12 +445,16 @@ class Studio(QWidget):
     def intro_changed(self, path):
         enabled = bool(path)
         self.intro_note.setVisible(enabled)
+        self.intro_quality.setVisible(enabled)
+        self.intro_quality.setCurrentIndex(0)
         self.format.setVisible(not enabled)
         self.burn_button.setText('Прожечь и собрать MKV с заставкой…' if enabled else 'Прожечь субтитры…')
 
     def final_options(self, opts):
         if self.intro.text():
             opts['intro'] = existing(self.intro)
+            if opts.get('mux'):
+                opts['intro_quality'] = ('copy', '14', '18')[self.intro_quality.currentIndex()]
         if self.make_mp4.isChecked():
             opts['mp4'] = 'aac' if self.mp4_audio.currentIndex() else 'lossless'
         return opts
@@ -818,6 +827,13 @@ class Studio(QWidget):
         if audio and abs(self.diff) > 500 and QMessageBox.question(self,'Проверьте синхронизацию',
                 self.lengths.text() + '\nПродолжить?') != QMessageBox.StandardButton.Yes:
             return
+        if self.intro.text() and self.intro_quality.currentIndex() != 0:
+            if QMessageBox.question(self, 'Перекодирование серии',
+                                    'Вся серия будет перекодирована в H.264, 8 бит (SDR). '
+                                    'Возможна потеря качества. Продолжить?',
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
         dest = self.target(src, ' [Рабочая партия]', '.mkv')
         if dest:
             ch, fonts, subs = [box.isChecked() for box in self.keep]
@@ -959,6 +975,7 @@ class Studio(QWidget):
                 self.job.finished.connect(restore_track)
         for k in FIELDS:
             getattr(self,k).setText(data[k])
+        self.intro_quality.setCurrentIndex(0)
         self.delay.setValue(data['delay'])
         self.lang.setCurrentText(data['language'])
         self.engine.setCurrentIndex(data['engine'])
